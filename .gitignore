@@ -11,3 +11,4 @@ src/*.egg-info/
 logs/
 build/
 dist/
+rust/target/

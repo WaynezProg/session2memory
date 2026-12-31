@@ -74,7 +74,8 @@ open -a "S2M Console"
 
 Nothing has to be set up in the app. At start it looks for session2memory by itself:
 
-1. the checkout the app was built from (it then runs `uv run session2memory` there);
+1. the checkout the app was built from (it runs `./rust/target/release/session2memory`
+   when executable, otherwise falls back to `uv run session2memory` there);
 2. otherwise the `session2memory` command on your `PATH`, as installed with
    `uv tool install "session2memory[semantic] @ git+https://github.com/WaynezProg/session2memory"`.
    Installed without the `[semantic]` extra, the command still works, but its

@@ -18,6 +18,20 @@ Tests live in `tests/`. Fixtures are under `tests/fixtures/`, golden output unde
 - `uv run ruff check .`: run lint and import-order checks.
 - `uv run mypy src/session2memory`: run strict type checks.
 
+### Rust CLI & Cutover
+
+The native Rust workspace lives under `rust/` (`crates/s2m-*`, including `s2m-index` for `auto_stats` triggers, `.s2mv` SIMD/striped-`pread` vector sidecars, and `.s2mi` mmap inverted token sidecars). Production scripts (`scripts/nightly-auto.sh`, `scripts/daily-session-memory-to-hks.sh`) and `S2M Console.app` prefer `rust/target/release/session2memory` when executable and fall back to `uv run session2memory`. Set `SESSION2MEMORY_USE_PYTHON=1` for instant rollback to Python (or `SESSION2MEMORY_BIN=/path/to/bin` to override). In `scripts/nightly-auto.sh`, `SESSION2MEMORY_AUTO_SEMANTIC=1` without `SESSION2MEMORY_EMBED_API_URL` (env or `~/.config/session2memory/env`) also falls back to Python `uv run --extra semantic`.
+
+On Rust, `auto run` supports wave-parallel LLM and embedding batches via `--llm-concurrency` / `SESSION2MEMORY_AUTO_LLM_CONCURRENCY` (default `4`) and `--embed-concurrency` / `SESSION2MEMORY_EMBED_CONCURRENCY` (default `4`). `scripts/nightly-auto.sh` passes `--llm-concurrency` only to the Rust binary branch (never on Python fallback). For `--rerank`, Rust uses `SESSION2MEMORY_RERANK_API_URL` first, then dynamically loads local `libonnxruntime` + cached `bge-reranker-v2-m3-int8` (`ort` `load-dynamic` + `tokenizers`, zero bundled runtime).
+
+- `cargo build --release --manifest-path rust/Cargo.toml`: build the stripped release binary (`rust/target/release/session2memory`).
+- `cargo test --workspace --manifest-path rust/Cargo.toml`: run Rust unit tests.
+- `cargo clippy --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings`: lint the Rust workspace.
+- `session2memory auto optimize --store ~/.local/share/session2memory/store --json`: ensure the 5 SQLite performance indexes, install `auto_stats` triggers + `idx_auto_sessions_pending_v2`, run `ANALYZE` / `PRAGMA optimize`, and rebuild sidecar indexes (`search.s2mi`, `vectors.*.s2mv`). Add `--no-sidecars` to skip sidecar rebuilds.
+- `session2memory auto serve --store ~/.local/share/session2memory/store`: persistent NDJSON console daemon used by `S2M Console.app` (`PersistentConsole` falls back to one-shot `Shell.run` for Python / older binaries).
+- `uv run python rust/tests/parity_harness.py`: run differential parity checks (Python vs Rust) in an isolated temp HOME.
+- `uv run python rust/tests/benchmark.py`: run performance, CPU, and RSS benchmarks (Python vs Rust).
+
 ## CodeGraph
 
 This repo maintains a CodeGraph index (`.codegraph/`, gitignored). When

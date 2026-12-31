@@ -45,6 +45,14 @@ enum CommandFinder {
                 directory: savedDirectory.isEmpty ? home : savedDirectory, source: .settings)
         }
         if let checkout {
+            if name == "session2memory" {
+                let rustBinary = "\(checkout)/rust/target/release/session2memory"
+                if FileManager.default.isExecutableFile(atPath: rustBinary) {
+                    return CommandChoice(
+                        command: "./rust/target/release/session2memory",
+                        directory: checkout, source: .checkout)
+                }
+            }
             return CommandChoice(command: "uv run \(name)", directory: checkout, source: .checkout)
         }
         if installed {

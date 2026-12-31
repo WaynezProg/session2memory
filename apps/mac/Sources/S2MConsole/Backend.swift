@@ -70,6 +70,352 @@ private final class DataBox: @unchecked Sendable {
     var data = Data()
 }
 
+private struct DaemonRequest: Encodable, Sendable {
+    let id: UInt64
+    let args: [String]
+}
+
+private struct DaemonResponseID: Decodable, Sendable {
+    let id: UInt64
+}
+
+enum DaemonError: Error {
+    /// Failed to start or exited before ever completing a request; safe to fall back to `Shell.run`.
+    case unavailable(String)
+    /// The daemon stopped after having served requests; next call restarts it.
+    case terminated(String)
+}
+
+/// Manages one long-lived `session2memory auto serve` subprocess speaking NDJSON over stdio.
+actor PersistentConsole {
+    static let shared = PersistentConsole()
+
+    struct Config: Hashable, Sendable {
+        let executablePath: String
+        let directory: String
+        let storeDirectory: String
+        let serveArguments: [String]
+
+        init(
+            executablePath: String, directory: String, storeDirectory: String,
+            serveArguments: [String] = ["auto", "serve"]
+        ) {
+            self.executablePath = (executablePath as NSString).expandingTildeInPath
+            self.directory = (directory as NSString).expandingTildeInPath
+            self.storeDirectory = (storeDirectory as NSString).expandingTildeInPath
+            self.serveArguments = serveArguments
+        }
+    }
+
+    private struct UnsupportedKey: Hashable, Sendable {
+        let config: Config
+        let modifiedAt: Date?
+    }
+
+    private var activeConfig: Config?
+    private var session: DaemonSession?
+    private var nextID: UInt64 = 1
+    private var unsupported: Set<UnsupportedKey> = []
+
+    /// Resolves `command` directly or relative to `directory` when it looks like a standalone
+    /// binary rather than a shell command (such as `uv run session2memory`).
+    static func resolveExecutable(command: String, directory: String) -> String? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("uv ") else { return nil }
+        let expandedCommand = (trimmed as NSString).expandingTildeInPath
+        let candidate: String
+        if expandedCommand.hasPrefix("/") {
+            candidate = expandedCommand
+        } else if !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expandedDir = (directory as NSString).expandingTildeInPath
+            candidate = URL(fileURLWithPath: expandedDir)
+                .appendingPathComponent(expandedCommand)
+                .standardizedFileURL.path
+        } else {
+            return nil
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory),
+            !isDirectory.boolValue,
+            FileManager.default.isExecutableFile(atPath: candidate)
+        else {
+            return nil
+        }
+        return candidate
+    }
+
+    /// PID of the currently running daemon, if alive. Useful for tests and diagnostics.
+    func currentProcessIdentifier() -> Int32? {
+        guard let session, session.isAlive else { return nil }
+        return session.processIdentifier
+    }
+
+    /// Stops any active daemon process and clears the active configuration.
+    func shutdown() {
+        let previous = session
+        session = nil
+        activeConfig = nil
+        previous?.stop()
+    }
+
+    /// Sends one NDJSON request and returns the raw JSON response line `Data`.
+    func request(config: Config, args: [String]) async throws -> Data {
+        let modDate = Self.modificationDate(of: config.executablePath)
+        let unsupportedKey = UnsupportedKey(config: config, modifiedAt: modDate)
+        if unsupported.contains(unsupportedKey) {
+            throw DaemonError.unavailable("auto serve unavailable for \(config.executablePath)")
+        }
+
+        let currentSession = try ensureSession(for: config)
+        let requestID = nextID
+        nextID &+= 1
+        if nextID == 0 { nextID = 1 }
+
+        do {
+            return try await currentSession.send(id: requestID, args: args)
+        } catch let error as DaemonError {
+            if session === currentSession {
+                session = nil
+                activeConfig = nil
+            }
+            if case .unavailable = error {
+                unsupported.insert(unsupportedKey)
+            }
+            throw error
+        }
+    }
+
+    private func ensureSession(for config: Config) throws -> DaemonSession {
+        if activeConfig == config, let session, session.isAlive {
+            return session
+        }
+        let previous = session
+        session = nil
+        activeConfig = nil
+        previous?.stop()
+
+        let started = try DaemonSession.start(config: config)
+        activeConfig = config
+        session = started
+        return started
+    }
+
+    private static func modificationDate(of path: String) -> Date? {
+        try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date
+    }
+}
+
+private final class DaemonSession: @unchecked Sendable {
+    private let process: Process
+    private let stdinHandle: FileHandle
+    private let stdoutHandle: FileHandle
+    private let stderrHandle: FileHandle
+    private let writeQueue = DispatchQueue(label: "com.session2memory.console.daemon.write")
+    private let readQueue = DispatchQueue(label: "com.session2memory.console.daemon.read")
+    private let stderrQueue = DispatchQueue(label: "com.session2memory.console.daemon.stderr")
+    private let lock = NSLock()
+    private var pending: [UInt64: CheckedContinuation<Data, Error>] = [:]
+    private var closed = false
+    private var hasServedResponse = false
+    private var stderrData = Data()
+    private let maxStderrBytes = 4096
+
+    var processIdentifier: Int32 { process.processIdentifier }
+
+    var isAlive: Bool {
+        lock.withLock { !closed } && process.isRunning
+    }
+
+    private init(
+        process: Process, stdinHandle: FileHandle, stdoutHandle: FileHandle,
+        stderrHandle: FileHandle
+    ) {
+        self.process = process
+        self.stdinHandle = stdinHandle
+        self.stdoutHandle = stdoutHandle
+        self.stderrHandle = stderrHandle
+        startReaders()
+    }
+
+    static func start(config: PersistentConsole.Config) throws -> DaemonSession {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: config.executablePath)
+        var arguments = config.serveArguments
+        if !config.storeDirectory.isEmpty {
+            arguments += ["--store", config.storeDirectory]
+        }
+        process.arguments = arguments
+        if !config.directory.isEmpty {
+            process.currentDirectoryURL = URL(fileURLWithPath: config.directory)
+        }
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardInput = stdinPipe
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let writeFD = stdinPipe.fileHandleForWriting.fileDescriptor
+        _ = fcntl(writeFD, F_SETNOSIGPIPE, 1)
+
+        do {
+            try process.run()
+        } catch {
+            throw DaemonError.unavailable(
+                "Could not start auto serve (\(config.executablePath)): "
+                    + error.localizedDescription)
+        }
+        return DaemonSession(
+            process: process,
+            stdinHandle: stdinPipe.fileHandleForWriting,
+            stdoutHandle: stdoutPipe.fileHandleForReading,
+            stderrHandle: stderrPipe.fileHandleForReading)
+    }
+
+    func send(id: UInt64, args: [String]) async throws -> Data {
+        let payload: Data
+        do {
+            var encoded = try JSONEncoder().encode(DaemonRequest(id: id, args: args))
+            encoded.append(0x0A)
+            payload = encoded
+        } catch {
+            throw BackendError(
+                message: "Could not encode session2memory request: \(error.localizedDescription)")
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let alreadyClosed = lock.withLock { () -> Bool in
+                if closed { return true }
+                pending[id] = continuation
+                return false
+            }
+            if alreadyClosed {
+                continuation.resume(throwing: makeExitError(detail: "daemon already stopped"))
+                return
+            }
+            writeQueue.async { [self] in
+                let isClosed = lock.withLock { closed }
+                guard !isClosed else { return }
+                do {
+                    try stdinHandle.write(contentsOf: payload)
+                } catch {
+                    finishAll(detail: "write failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func stop() {
+        let shouldTerminate = lock.withLock { () -> Bool in
+            if closed { return false }
+            closed = true
+            return true
+        }
+        guard shouldTerminate else { return }
+        try? stdinHandle.close()
+        if process.isRunning {
+            process.terminate()
+        }
+        let waiters = lock.withLock { () -> [CheckedContinuation<Data, Error>] in
+            let list = Array(pending.values)
+            pending.removeAll()
+            return list
+        }
+        let error = DaemonError.terminated("daemon restarted")
+        for waiter in waiters {
+            waiter.resume(throwing: error)
+        }
+    }
+
+    private func startReaders() {
+        stderrQueue.async { [self] in
+            while true {
+                let chunk = stderrHandle.availableData
+                if chunk.isEmpty { break }
+                lock.withLock {
+                    stderrData.append(chunk)
+                    if stderrData.count > maxStderrBytes {
+                        stderrData.removeFirst(stderrData.count - maxStderrBytes)
+                    }
+                }
+            }
+        }
+
+        readQueue.async { [self] in
+            var buffer = Data()
+            while true {
+                let chunk = stdoutHandle.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer.subdata(in: buffer.startIndex..<newlineIndex)
+                    buffer.removeSubrange(buffer.startIndex...newlineIndex)
+                    handleLine(lineData)
+                }
+            }
+            let tail = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                handleLine(tail)
+            }
+            process.waitUntilExit()
+            let detail = stderrTail()
+            let statusNote = "exit \(process.terminationStatus)"
+            finishAll(detail: detail.isEmpty ? statusNote : "\(statusNote): \(detail)")
+        }
+    }
+
+    private func handleLine(_ lineData: Data) {
+        let trimmed = lineData.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+            let header = try? JSONDecoder().decode(DaemonResponseID.self, from: trimmed)
+        else {
+            return
+        }
+        let continuation = lock.withLock { () -> CheckedContinuation<Data, Error>? in
+            hasServedResponse = true
+            return pending.removeValue(forKey: header.id)
+        }
+        continuation?.resume(returning: trimmed)
+    }
+
+    private func finishAll(detail: String) {
+        let (waiters, servedBefore) = lock.withLock {
+            () -> ([CheckedContinuation<Data, Error>], Bool) in
+            closed = true
+            let list = Array(pending.values)
+            pending.removeAll()
+            return (list, hasServedResponse)
+        }
+        try? stdinHandle.close()
+        let error: Error = servedBefore
+            ? DaemonError.terminated(detail)
+            : DaemonError.unavailable("auto serve exited (\(detail))")
+        for waiter in waiters {
+            waiter.resume(throwing: error)
+        }
+    }
+
+    private func makeExitError(detail: String) -> Error {
+        let servedBefore = lock.withLock { hasServedResponse }
+        return servedBefore
+            ? DaemonError.terminated(detail)
+            : DaemonError.unavailable(detail)
+    }
+
+    private func stderrTail() -> String {
+        let data = lock.withLock { stderrData }
+        return (String(data: data, encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private extension Data {
+    func trimmingCharacters(in set: CharacterSet) -> Data {
+        guard let text = String(data: self, encoding: .utf8) else { return self }
+        return text.trimmingCharacters(in: set).data(using: .utf8) ?? self
+    }
+}
+
 struct ShellResult {
     let status: Int32
     let output: String
@@ -162,6 +508,31 @@ struct Backend {
     // MARK: session2memory
 
     private func console<T: Decodable>(_ arguments: [String]) async throws -> T {
+        let data: Data
+        if let executable = PersistentConsole.resolveExecutable(
+            command: s2mCommand, directory: s2mDirectory)
+        {
+            let config = PersistentConsole.Config(
+                executablePath: executable,
+                directory: s2mDirectory,
+                storeDirectory: storeDirectory)
+            do {
+                data = try await PersistentConsole.shared.request(config: config, args: arguments)
+            } catch let error as DaemonError {
+                switch error {
+                case .unavailable:
+                    data = try await runOneShotConsole(arguments)
+                case .terminated(let message):
+                    throw BackendError(message: "session2memory daemon stopped (\(message))")
+                }
+            }
+        } else {
+            data = try await runOneShotConsole(arguments)
+        }
+        return try decodeEnvelope(data)
+    }
+
+    private func runOneShotConsole(_ arguments: [String]) async throws -> Data {
         var parts = [s2mCommand, "auto", "console"] + arguments.map(Shell.quote)
         if !storeDirectory.isEmpty {
             parts += ["--store", Shell.quote((storeDirectory as NSString).expandingTildeInPath)]
@@ -170,6 +541,10 @@ struct Backend {
         guard let data = lastJSONLine(result.output) else {
             throw BackendError(message: failureText(result, what: "session2memory"))
         }
+        return data
+    }
+
+    private func decodeEnvelope<T: Decodable>(_ data: Data) throws -> T {
         let envelope: Envelope<T>
         do {
             envelope = try JSONDecoder().decode(Envelope<T>.self, from: data)

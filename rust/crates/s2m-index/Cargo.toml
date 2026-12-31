@@ -1,0 +1,17 @@
+[package]
+name = "s2m-index"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+memmap2.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

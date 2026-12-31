@@ -1,0 +1,32 @@
+[package]
+name = "s2m-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "session2memory"
+path = "src/main.rs"
+
+[dependencies]
+s2m-core = { path = "../s2m-core" }
+s2m-adapters = { path = "../s2m-adapters" }
+s2m-state = { path = "../s2m-state" }
+s2m-auto = { path = "../s2m-auto" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+dirs.workspace = true
+html-escape.workspace = true
+rand.workspace = true
+ratatui.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tiny_http.workspace = true
+url.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

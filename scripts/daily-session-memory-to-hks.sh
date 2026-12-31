@@ -16,6 +16,8 @@ Defaults:
 Environment overrides:
   SESSION2MEMORY_OUTPUT_ROOT
   SESSION2MEMORY_TOOLS
+  SESSION2MEMORY_BIN          explicit session2memory executable override
+  SESSION2MEMORY_USE_PYTHON   1 = force Python fallback via `uv run session2memory`
   HKS_REPO
   KS_ROOT
   HKS_EMBEDDING_MODEL
@@ -80,6 +82,14 @@ esac
 
 script_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(CDPATH= cd -- "$script_dir/.." && pwd)"
+rust_bin="$repo_root/rust/target/release/session2memory"
+if [ -n "${SESSION2MEMORY_BIN:-}" ]; then
+  s2m_cmd=("$SESSION2MEMORY_BIN")
+elif [ "${SESSION2MEMORY_USE_PYTHON:-0}" != "1" ] && [ -x "$rust_bin" ]; then
+  s2m_cmd=("$rust_bin")
+else
+  s2m_cmd=(uv run session2memory)
+fi
 output_root="${SESSION2MEMORY_OUTPUT_ROOT:-"$repo_root/out/session-memory"}"
 dated_output="$output_root/$target_date"
 if [ -n "${HKS_REPO:-}" ]; then
@@ -116,7 +126,7 @@ done
 
 (
   cd "$repo_root"
-  uv run session2memory import --date "$target_date" --output "$dated_output" "${tool_args[@]}" --dry-run
+  "${s2m_cmd[@]}" import --date "$target_date" --output "$dated_output" "${tool_args[@]}" --dry-run
 )
 
 if [ "$dry_run" -eq 1 ]; then
@@ -130,7 +140,7 @@ fi
 
 (
   cd "$repo_root"
-  uv run session2memory import --date "$target_date" --output "$dated_output" "${tool_args[@]}"
+  "${s2m_cmd[@]}" import --date "$target_date" --output "$dated_output" "${tool_args[@]}"
 )
 
 (
