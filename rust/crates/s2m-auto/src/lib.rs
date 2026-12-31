@@ -46,8 +46,10 @@ pub use retopic::{
 };
 pub use run::{run_auto, AutoConfig, RunHooks, SchemaInitFn, ALL_STEPS, DB_NAME, LAST_SCAN_KEY};
 pub use scan::{
-    build_digest, read_rollout_summary, scan_records, scan_with_provider, scope_for, user_request,
+    build_digest, load_bad_files, merge_bad_files, read_rollout_summary, save_bad_files,
+    scan_records, scan_with_provider, scan_with_provider_quarantined, scope_for, user_request,
     RolloutSummary, ScanObservation, ScanProvider, ScanRegistry, ScanReport, ScanSources,
+    MAX_BAD_FILES, MAX_ERROR_PATHS, SCAN_BAD_FILES_KEY,
 };
 pub use scope::{forced_reader, forced_reader_lookup, openclaw_roots, plugin_session_owner, within, Reader, Scope};
 pub use secrets::{scrub_secrets, scrub_secrets_default};
@@ -55,11 +57,11 @@ pub use semantic::{
     alternating, cosine_dot_blob, decode_f32_le, default_embed_concurrency, embed_model_name,
     embed_model_name_from_env, embed_pending, embed_pending_with_concurrency, encode_f32_le,
     load_embedder, load_reranker, normalise_f32, refresh_existing_sidecars, semantic_search,
-    semantic_search_with_index, task_prefixes, validate_service_url, without_repeats, ApiEmbedder,
-    ApiReranker, EmbedReport, Embedder, Reranker, DEFAULT_EMBED_API_MODEL,
-    DEFAULT_EMBED_CONCURRENCY, DEFAULT_EMBED_MODEL, DEFAULT_RERANK_MODEL, EMBED_API_RETRIES,
-    EMBED_CONCURRENCY_ENV, FRESH_MEMORIES, KEYWORD_SLOTS, MAX_API_EMBED_CONCURRENCY, RERANK_CHARS,
-    RERANK_POOL,
+    semantic_search_with_engines, semantic_search_with_index, task_prefixes, validate_service_url,
+    without_repeats, ApiEmbedder, ApiReranker, EmbedReport, Embedder, Reranker,
+    DEFAULT_EMBED_API_MODEL, DEFAULT_EMBED_CONCURRENCY, DEFAULT_EMBED_MODEL, DEFAULT_RERANK_MODEL,
+    EMBED_API_RETRIES, EMBED_CONCURRENCY_ENV, FRESH_MEMORIES, KEYWORD_SLOTS,
+    MAX_API_EMBED_CONCURRENCY, RERANK_CHARS, RERANK_POOL,
 };
 pub use store::{
     is_memory, memory_id_for, normalize, search_tokens, topic_name, AddMemoryInput, AutoStore,

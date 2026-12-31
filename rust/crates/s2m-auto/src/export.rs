@@ -52,8 +52,9 @@ pub fn bounded_threads() -> usize {
 fn with_bounded_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let pool_opt = POOL.get_or_init(|| {
+        // Cap export workers at <=4 to reduce APFS metadata/rename contention.
         rayon::ThreadPoolBuilder::new()
-            .num_threads(bounded_threads())
+            .num_threads(bounded_threads().clamp(1, 4))
             .build()
             .ok()
     });
@@ -342,7 +343,7 @@ fn flush_chunk(
                 let content_hash = sha256_prefix(content, 16);
                 let safe_rel = !(rel.contains('\t') || rel.contains('\n') || rel.contains('\r'));
 
-                if let Ok(meta) = fs::metadata(path) {
+                let exists = if let Ok(meta) = fs::metadata(path) {
                     let disk_len = meta.len();
                     let disk_mtime = meta_mtime_ns(&meta);
                     if safe_rel {
@@ -371,9 +372,18 @@ fn flush_chunk(
                             }
                         }
                     }
-                }
+                    true
+                } else {
+                    false
+                };
 
-                atomic_write(path, content)?;
+                // Direct write for brand-new files avoids APFS temp+rename overhead;
+                // overwrites of existing files stay strictly atomic via temp+rename.
+                if exists {
+                    atomic_write(path, content)?;
+                } else {
+                    fs::write(path, content)?;
+                }
                 let new_mtime = fs::metadata(path).map(|m| meta_mtime_ns(&m)).unwrap_or(0);
                 Ok((true, rel, (content_len, new_mtime, content_hash)))
             })

@@ -1661,6 +1661,7 @@ dependencies = [
  "s2m-adapters",
  "s2m-auto",
  "s2m-core",
+ "s2m-index",
  "s2m-state",
  "serde",
  "serde_json",

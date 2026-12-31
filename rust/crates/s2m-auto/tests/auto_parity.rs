@@ -1576,3 +1576,363 @@ fn phase4_local_onnx_reranker_missing_and_live_sanity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn phase5_scan_bad_file_quarantine() -> Result<()> {
+    use s2m_auto::{
+        load_bad_files, merge_bad_files, ScanObservation, ScanProvider, ScanRegistry,
+        LAST_SCAN_KEY, MAX_BAD_FILES, SCAN_BAD_FILES_KEY,
+    };
+    use s2m_core::models::SourceHome;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use chrono::DateTime;
+
+    struct NoopRegistry;
+    impl ScanRegistry for NoopRegistry {
+        fn register_home(&mut self, _home: &SourceHome) -> Result<()> {
+            Ok(())
+        }
+        fn observe(
+            &mut self,
+            _record: &SessionRecord,
+            _workspace_id: Option<&str>,
+        ) -> Result<ScanObservation> {
+            Ok(ScanObservation {
+                reason: "first-seen".into(),
+                has_new_content: true,
+                version_no: 1,
+            })
+        }
+    }
+
+    struct MockQuarantineProvider {
+        // (path, mtime_ns, should_fail)
+        files: Mutex<Vec<(PathBuf, i64, bool)>>,
+    }
+
+    impl ScanProvider for MockQuarantineProvider {
+        fn collect_records(
+            &self,
+            _sources: &ScanSources,
+            _since: DateTime<Utc>,
+            _max_bytes: u64,
+            _report: &mut s2m_auto::ScanReport,
+        ) -> Vec<SessionRecord> {
+            Vec::new()
+        }
+
+        fn collect_records_with_quarantine(
+            &self,
+            _sources: &ScanSources,
+            _since: DateTime<Utc>,
+            _max_bytes: u64,
+            bad_files: &std::collections::HashMap<String, i64>,
+            report: &mut s2m_auto::ScanReport,
+        ) -> Vec<SessionRecord> {
+            let files = self.files.lock().unwrap();
+            for (path, mtime_ns, should_fail) in files.iter() {
+                report.files_seen += 1;
+                let key = path.to_string_lossy().into_owned();
+                if let Some(&bad_mtime) = bad_files.get(&key) {
+                    if bad_mtime == *mtime_ns {
+                        report.record_quarantined();
+                        continue;
+                    }
+                }
+                if *should_fail {
+                    report.record_read_error(path, *mtime_ns, "corrupt jsonl line");
+                } else if bad_files.contains_key(&key) {
+                    report.record_recovered(path);
+                }
+            }
+            Vec::new()
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let store_dir = dir.path().join("store");
+    let bad_path = dir.path().join("bad-a.jsonl");
+    let bad_key = bad_path.to_string_lossy().into_owned();
+
+    let mut cfg = AutoConfig::new(store_dir.clone(), ScanSources::default());
+    cfg.steps = vec!["scan".to_string()];
+
+    // Run 1: file A fails -> read_errors=1, error_paths has A, bad_files persists, LAST_SCAN_KEY NOT set.
+    let provider = MockQuarantineProvider {
+        files: Mutex::new(vec![(bad_path.clone(), 1000, true)]),
+    };
+    let mut reg = NoopRegistry;
+    let t1 = Utc.with_ymd_and_hms(2026, 11, 17, 1, 0, 0).unwrap();
+    let rep1 = run_auto(
+        &cfg,
+        RunHooks {
+            provider: Some(&provider),
+            registry: Some(&mut reg),
+            ..Default::default()
+        },
+        Some(t1),
+    )?;
+    assert_eq!(rep1["scan"]["read_errors"], 1);
+    assert!(rep1["scan"].get("quarantined_errors").is_none());
+    let err_paths = rep1["scan"]["error_paths"].as_array().expect("error_paths");
+    assert_eq!(err_paths.len(), 1);
+    assert!(err_paths[0].as_str().unwrap().contains("bad-a.jsonl"));
+    assert!(err_paths[0].as_str().unwrap().contains("corrupt jsonl line"));
+    {
+        let s = AutoStore::open_read_only(&cfg.db_path())?.expect("db");
+        assert_eq!(load_bad_files(&s).get(&bad_key), Some(&1000));
+        assert!(s.get_meta(LAST_SCAN_KEY)?.is_none());
+    }
+
+    // Run 2: same mtime_ns -> quarantined_errors=1, read_errors=0, LAST_SCAN_KEY advances!
+    let t2 = Utc.with_ymd_and_hms(2026, 11, 17, 2, 0, 0).unwrap();
+    let rep2 = run_auto(
+        &cfg,
+        RunHooks {
+            provider: Some(&provider),
+            registry: Some(&mut reg),
+            ..Default::default()
+        },
+        Some(t2),
+    )?;
+    assert_eq!(rep2["scan"]["read_errors"], 0);
+    assert_eq!(rep2["scan"]["quarantined_errors"], 1);
+    assert!(rep2["scan"].get("error_paths").is_none());
+    let last_scan_after_r2 = {
+        let s = AutoStore::open_read_only(&cfg.db_path())?.expect("db");
+        assert_eq!(load_bad_files(&s).get(&bad_key), Some(&1000));
+        s.get_meta(LAST_SCAN_KEY)?.expect("LAST_SCAN_KEY must advance")
+    };
+    assert!(last_scan_after_r2.starts_with("2026-11-17T02:00:00"));
+
+    // Run 3: mtime_ns changed and file now succeeds -> cleared from quarantine map!
+    *provider.files.lock().unwrap() = vec![(bad_path.clone(), 2000, false)];
+    let t3 = Utc.with_ymd_and_hms(2026, 11, 17, 3, 0, 0).unwrap();
+    let rep3 = run_auto(
+        &cfg,
+        RunHooks {
+            provider: Some(&provider),
+            registry: Some(&mut reg),
+            ..Default::default()
+        },
+        Some(t3),
+    )?;
+    assert_eq!(rep3["scan"]["read_errors"], 0);
+    assert!(rep3["scan"].get("quarantined_errors").is_none());
+    let bad_json_after_r3 = {
+        let s = AutoStore::open_read_only(&cfg.db_path())?.expect("db");
+        assert!(load_bad_files(&s).is_empty());
+        s.get_meta(SCAN_BAD_FILES_KEY)?
+    };
+    assert_eq!(bad_json_after_r3.as_deref(), Some("{}"));
+
+    // Run 4: dry_run emits error_paths & quarantined_errors without mutating DB meta on disk.
+    let bad_b = dir.path().join("bad-b.jsonl");
+    *provider.files.lock().unwrap() = vec![(bad_b, 3000, true)];
+    let mut dry_cfg = AutoConfig::new(store_dir.clone(), ScanSources::default());
+    dry_cfg.steps = vec!["scan".to_string()];
+    dry_cfg.dry_run = true;
+    let t4 = Utc.with_ymd_and_hms(2026, 11, 17, 4, 0, 0).unwrap();
+    let rep4 = run_auto(
+        &dry_cfg,
+        RunHooks {
+            provider: Some(&provider),
+            registry: Some(&mut reg),
+            ..Default::default()
+        },
+        Some(t4),
+    )?;
+    assert_eq!(rep4["scan"]["read_errors"], 1);
+    assert!(rep4["scan"]["error_paths"][0]
+        .as_str()
+        .unwrap()
+        .contains("bad-b.jsonl"));
+    {
+        let s = AutoStore::open_read_only(&cfg.db_path())?.expect("db");
+        assert!(load_bad_files(&s).is_empty(), "dry_run must NOT persist bad_files");
+        assert!(
+            s.get_meta(LAST_SCAN_KEY)?.unwrap().starts_with("2026-11-17T03:00:00"),
+            "dry_run must NOT mutate LAST_SCAN_KEY"
+        );
+    }
+
+    // Also verify merge_bad_files caps at MAX_BAD_FILES (500) keeping newest by mtime_ns.
+    let existing = std::collections::HashMap::new();
+    let batch: Vec<(String, i64)> = (0..(MAX_BAD_FILES + 25))
+        .map(|i| (format!("/f/{i:04}.jsonl"), i as i64))
+        .collect();
+    let capped = merge_bad_files(&existing, &batch, &[]);
+    assert_eq!(capped.len(), MAX_BAD_FILES);
+    assert!(!capped.contains_key("/f/0000.jsonl"));
+    assert!(!capped.contains_key("/f/0024.jsonl"));
+    assert_eq!(capped.get("/f/0025.jsonl"), Some(&25));
+    assert_eq!(capped.get("/f/0524.jsonl"), Some(&524));
+    Ok(())
+}
+
+#[test]
+fn phase5_export_new_vs_overwrite_and_no_leftover_tmp() -> Result<()> {
+    let dir = TempDir::new()?;
+    let store = AutoStore::open(&dir.path().join("exp5.db"))?;
+    let (m_id, _) = store.add_memory(&AddMemoryInput {
+        project: "/repo",
+        scope: Scope::Coding,
+        kind: "fact",
+        text: "original token alpha",
+        evidence: &[],
+        run_id: None,
+        supersedes_id: None,
+        now: parse_timestamp_utc("2026-11-17T01:00:00Z"),
+        topic_id: None,
+    })?;
+    let out = dir.path().join("out");
+    let assert_no_tmp = |root: &Path| {
+        for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+            let name = entry.file_name().to_string_lossy();
+            assert!(!name.contains(".s2m-tmp"), "leftover tmp file: {name}");
+        }
+    };
+
+    // 1. Brand-new files (direct write path).
+    let r1 = export(&store, &out, Reader::Coding, None)?;
+    assert_eq!(r1.files_written, 1);
+    assert_no_tmp(&out);
+    let proj_file = out
+        .join("projects")
+        .join(format!("{}.md", project_slug("/repo")));
+    let v1 = fs::read_to_string(&proj_file)?;
+    assert!(v1.contains("original token alpha"));
+
+    // 2. Same-length overwrite (atomic temp+rename path).
+    store.connection().execute(
+        "UPDATE auto_memories SET text='original token brava' WHERE memory_id=?",
+        [&m_id],
+    )?;
+    let r2 = export(&store, &out, Reader::Coding, None)?;
+    assert_eq!(r2.files_written, 1);
+    assert_no_tmp(&out);
+    let v2 = fs::read_to_string(&proj_file)?;
+    assert_eq!(v2.len(), v1.len());
+    assert!(v2.contains("original token brava"));
+
+    // 3. Different-length overwrite (atomic temp+rename path).
+    store.connection().execute(
+        "UPDATE auto_memories SET text='updated much longer text for overwrite check' WHERE memory_id=?",
+        [&m_id],
+    )?;
+    let r3 = export(&store, &out, Reader::Coding, None)?;
+    assert_eq!(r3.files_written, 1);
+    assert_no_tmp(&out);
+    assert!(fs::read_to_string(&proj_file)?.contains("updated much longer text"));
+    Ok(())
+}
+
+#[test]
+fn phase5_semantic_search_with_engines_cached_reranker() -> Result<()> {
+    use s2m_auto::semantic_search_with_engines;
+
+    struct StaticEmbedder;
+    impl Embedder for StaticEmbedder {
+        fn model(&self) -> &str {
+            "p5-emb"
+        }
+        fn embed(&self, texts: &[String], _query: bool) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+
+    struct CountingReranker {
+        calls: AtomicUsize,
+        reverse: bool,
+    }
+    impl Reranker for CountingReranker {
+        fn score(&self, _query: &str, docs: &[String]) -> Result<Vec<f64>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(docs
+                .iter()
+                .enumerate()
+                .map(|(i, _)| if self.reverse { -(i as f64) } else { i as f64 })
+                .collect())
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let mut store = AutoStore::open(&dir.path().join("eng.db"))?;
+    let (m1, _) = store.add_memory(&AddMemoryInput {
+        project: "/repo",
+        scope: Scope::Coding,
+        kind: "fact",
+        text: "first memory item",
+        evidence: &[],
+        run_id: None,
+        supersedes_id: None,
+        now: parse_timestamp_utc("2026-11-17T01:00:00Z"),
+        topic_id: None,
+    })?;
+    let (m2, _) = store.add_memory(&AddMemoryInput {
+        project: "/repo",
+        scope: Scope::Coding,
+        kind: "fact",
+        text: "second memory item",
+        evidence: &[],
+        run_id: None,
+        supersedes_id: None,
+        now: parse_timestamp_utc("2026-11-17T02:00:00Z"),
+        topic_id: None,
+    })?;
+    let vec_blob = encode_f32_le(&[1.0, 0.0]);
+    store.put_vectors(
+        "p5-emb",
+        &[
+            (m1, "d1".into(), vec_blob.clone()),
+            (m2, "d2".into(), vec_blob),
+        ],
+    )?;
+
+    let emb = StaticEmbedder;
+    let cached = CountingReranker {
+        calls: AtomicUsize::new(0),
+        reverse: false,
+    };
+    let explicit = CountingReranker {
+        calls: AtomicUsize::new(0),
+        reverse: true,
+    };
+
+    // reranker = None -> cached_reranker is used.
+    let res1 = semantic_search_with_engines(
+        &store,
+        "memory",
+        &emb,
+        None,
+        None,
+        Reader::Coding,
+        5,
+        RERANK_POOL,
+        None,
+        Some(&cached),
+    )?
+    .expect("hits");
+    assert_eq!(res1.len(), 2);
+    assert_eq!(cached.calls.load(Ordering::SeqCst), 1);
+
+    // reranker = Some -> explicit overrides cached_reranker.
+    let res2 = semantic_search_with_engines(
+        &store,
+        "memory",
+        &emb,
+        Some(&explicit),
+        None,
+        Reader::Coding,
+        5,
+        RERANK_POOL,
+        None,
+        Some(&cached),
+    )?
+    .expect("hits");
+    assert_eq!(res2.len(), 2);
+    assert_eq!(explicit.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cached.calls.load(Ordering::SeqCst), 1, "explicit must override cached");
+    Ok(())
+}

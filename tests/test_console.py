@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from test_auto_pipeline import NOW
 from typer.testing import CliRunner
 
 from session2memory.auto import console
@@ -22,6 +21,7 @@ BETA = "/work/beta"
 
 def build(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     """A store with two projects, three sessions, and memory in every state."""
+    base_now = datetime.now(UTC) - timedelta(days=1)
     store_dir = tmp_path / "store"
     store_dir.mkdir()
     store = AutoStore.open(store_dir / DB_NAME)
@@ -45,7 +45,7 @@ def build(tmp_path: Path) -> tuple[Path, dict[str, str]]:
                 title=None,
                 digest=f"U: 要求 {index}\nA: 回覆 {index}",
                 version_no=1,
-                last_activity=(NOW + timedelta(hours=index)).isoformat(timespec="seconds"),
+                last_activity=(base_now + timedelta(hours=index)).isoformat(timespec="seconds"),
                 native_summary=None,
             )
         store.mark_curated("codex:s1", 1, title="匯出格式", summary="改用 Parquet")
@@ -55,7 +55,7 @@ def build(tmp_path: Path) -> tuple[Path, dict[str, str]]:
         ) -> None:
             ids[name], _ = store.add_memory(
                 project=project, scope="coding", kind="decision", text=text,
-                evidence=[evidence], run_id="r1", now=NOW, **more,  # type: ignore[arg-type]
+                evidence=[evidence], run_id="r1", now=base_now, **more,  # type: ignore[arg-type]
             )  # fmt: skip
 
         remember("old", "匯出格式用 CSV", "codex:s1")

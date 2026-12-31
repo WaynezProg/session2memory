@@ -12,6 +12,7 @@ s2m-core = { path = "../s2m-core" }
 s2m-adapters = { path = "../s2m-adapters" }
 s2m-state = { path = "../s2m-state" }
 s2m-auto = { path = "../s2m-auto" }
+s2m-index = { path = "../s2m-index" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

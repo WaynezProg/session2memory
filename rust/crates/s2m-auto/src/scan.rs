@@ -27,6 +27,13 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 300_000_000;
 pub const DIGEST_CHARS: usize = 3000;
 pub const REQUEST_CHARS: usize = 400;
 pub const REPLY_CHARS: usize = 500;
+pub const SCAN_BAD_FILES_KEY: &str = "scan_bad_files";
+pub const MAX_BAD_FILES: usize = 500;
+pub const MAX_ERROR_PATHS: usize = 20;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 const MIN_REQUEST_WEIGHT: usize = 9;
 const REQUEST_TAGS: &[&str] = &["user_query", "pasted_content"];
 const INJECTED_TAGS: &[&str] = &["heartbeat", "skill", "rules"];
@@ -67,6 +74,79 @@ pub struct ScanReport {
     pub native_summaries_adopted: usize,
     pub projects_filled: usize,
     pub by_tool: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub quarantined_errors: usize,
+    #[serde(skip)]
+    pub new_bad_files: Vec<(String, i64)>,
+    #[serde(skip)]
+    pub recovered_bad_files: Vec<String>,
+}
+
+impl ScanReport {
+    /// Record a read/parse error for quarantine tracking and diagnostics (capped at `MAX_ERROR_PATHS`).
+    pub fn record_read_error(&mut self, path: &Path, mtime_ns: i64, reason: &str) {
+        self.read_errors += 1;
+        let p = path_to_posix(path);
+        self.new_bad_files.push((p.clone(), mtime_ns));
+        if self.error_paths.len() < MAX_ERROR_PATHS {
+            let short_reason = truncate_chars(reason, 120);
+            if short_reason.is_empty() {
+                self.error_paths.push(p);
+            } else {
+                self.error_paths.push(format!("{p}: {short_reason}"));
+            }
+        }
+    }
+
+    /// Record a previously quarantined bad file skipped because its `mtime_ns` is unchanged.
+    pub fn record_quarantined(&mut self) {
+        self.quarantined_errors += 1;
+    }
+
+    /// Record a previously quarantined path whose `mtime_ns` changed and parsed successfully.
+    pub fn record_recovered(&mut self, path: &Path) {
+        self.recovered_bad_files.push(path_to_posix(path));
+    }
+}
+
+/// Load persisted bad-file quarantine map `{path: mtime_ns}` from `auto_meta`.
+pub fn load_bad_files(store: &AutoStore) -> HashMap<String, i64> {
+    let Ok(Some(raw)) = store.get_meta(SCAN_BAD_FILES_KEY) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, i64>>(&raw).unwrap_or_default()
+}
+
+/// Merge new failures and recoveries into the quarantine map, capping at `MAX_BAD_FILES`
+/// newest entries by `mtime_ns`.
+pub fn merge_bad_files(
+    existing: &HashMap<String, i64>,
+    new_bad: &[(String, i64)],
+    recovered: &[String],
+) -> HashMap<String, i64> {
+    let mut merged = existing.clone();
+    for path in recovered {
+        merged.remove(path);
+    }
+    for (path, mtime_ns) in new_bad {
+        merged.insert(path.clone(), *mtime_ns);
+    }
+    if merged.len() > MAX_BAD_FILES {
+        let mut entries: Vec<(String, i64)> = merged.into_iter().collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        entries.truncate(MAX_BAD_FILES);
+        merged = entries.into_iter().collect();
+    }
+    merged
+}
+
+/// Persist the bad-file quarantine map deterministically to `auto_meta`.
+pub fn save_bad_files(store: &AutoStore, bad_files: &HashMap<String, i64>) -> Result<()> {
+    let sorted: BTreeMap<&String, &i64> = bad_files.iter().collect();
+    let json = serde_json::to_string(&sorted)?;
+    store.set_meta(SCAN_BAD_FILES_KEY, &json)
 }
 
 /// Outcome of observing a `SessionRecord` in the source registry.
@@ -94,6 +174,19 @@ pub trait ScanProvider: Sync {
         max_bytes: u64,
         report: &mut ScanReport,
     ) -> Vec<SessionRecord>;
+
+    /// Discover and read sessions while skipping unchanged quarantined files in `bad_files`.
+    /// Default delegates to `collect_records` for backward compatibility.
+    fn collect_records_with_quarantine(
+        &self,
+        sources: &ScanSources,
+        since: DateTime<Utc>,
+        max_bytes: u64,
+        _bad_files: &HashMap<String, i64>,
+        report: &mut ScanReport,
+    ) -> Vec<SessionRecord> {
+        self.collect_records(sources, since, max_bytes, report)
+    }
 
     /// Look up the current workspace for an Antigravity conversation ID (optional).
     fn antigravity_workspace(&self, _root: &Path, _session_id: &str) -> Option<PathBuf> {
@@ -679,8 +772,23 @@ pub fn scan_with_provider(
     since: DateTime<Utc>,
     max_bytes: u64,
 ) -> Result<ScanReport> {
+    let empty = HashMap::new();
+    scan_with_provider_quarantined(registry, store, sources, provider, since, max_bytes, &empty)
+}
+
+/// Full scan with bad-file quarantine support (`bad_files` maps `{path: mtime_ns}`).
+pub fn scan_with_provider_quarantined(
+    registry: &mut dyn ScanRegistry,
+    store: &AutoStore,
+    sources: &ScanSources,
+    provider: &dyn ScanProvider,
+    since: DateTime<Utc>,
+    max_bytes: u64,
+    bad_files: &HashMap<String, i64>,
+) -> Result<ScanReport> {
     let mut report = ScanReport::default();
-    let records = provider.collect_records(sources, since, max_bytes, &mut report);
+    let records =
+        provider.collect_records_with_quarantine(sources, since, max_bytes, bad_files, &mut report);
     let mut report = scan_records(registry, store, sources, records, report)?;
 
     if let Some(ref ag_root) = sources.antigravity_root {

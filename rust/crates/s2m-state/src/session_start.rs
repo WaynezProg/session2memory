@@ -524,19 +524,36 @@ pub fn previous_sessions(
     since: f64,
     extra: Option<&ExtraCandidatesFinder>,
 ) -> Vec<Candidate> {
-    let mut found = Vec::new();
-    if let Some(root) = roots.get("claude").filter(|p| p.exists()) {
-        found.extend(claude_candidates(root, workspace, since));
-    }
-    if let Some(root) = roots.get("codex").filter(|p| p.exists()) {
-        found.extend(codex_candidates(root, workspace, since));
-    }
-    if let Some(root) = roots.get("grok").filter(|p| p.exists()) {
-        found.extend(grok_candidates(root, workspace, since));
-    }
-    if let Some(extra_fn) = extra {
-        found.extend(extra_fn(roots, workspace, since));
-    }
+    let claude_root = roots.get("claude").filter(|p| p.exists()).map(PathBuf::as_path);
+    let codex_root = roots.get("codex").filter(|p| p.exists()).map(PathBuf::as_path);
+    let grok_root = roots.get("grok").filter(|p| p.exists()).map(PathBuf::as_path);
+
+    let (claude_res, codex_res, grok_res, extra_res) = std::thread::scope(|s| {
+        let claude_h =
+            claude_root.map(|root| s.spawn(move || claude_candidates(root, workspace, since)));
+        let codex_h =
+            codex_root.map(|root| s.spawn(move || codex_candidates(root, workspace, since)));
+        let grok_h =
+            grok_root.map(|root| s.spawn(move || grok_candidates(root, workspace, since)));
+        // Run `extra` on the calling thread so all 4 scan concurrently without requiring
+        // `ExtraCandidatesFinder: Sync` or spawning a redundant 4th thread.
+        let extra_res = extra.map(|f| f(roots, workspace, since)).unwrap_or_default();
+        (
+            claude_h.and_then(|h| h.join().ok()).unwrap_or_default(),
+            codex_h.and_then(|h| h.join().ok()).unwrap_or_default(),
+            grok_h.and_then(|h| h.join().ok()).unwrap_or_default(),
+            extra_res,
+        )
+    });
+
+    let mut found = Vec::with_capacity(
+        claude_res.len() + codex_res.len() + grok_res.len() + extra_res.len(),
+    );
+    found.extend(claude_res);
+    found.extend(codex_res);
+    found.extend(grok_res);
+    found.extend(extra_res);
+
     let chats: std::collections::HashSet<String> = found
         .iter()
         .filter(|c| c.tool == "cursor")

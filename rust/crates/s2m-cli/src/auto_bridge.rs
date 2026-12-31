@@ -276,6 +276,56 @@ fn file_mtime_secs(path: &Path) -> Option<f64> {
         .map(|d| d.as_secs_f64())
 }
 
+fn file_mtime_ns(path: &Path) -> i64 {
+    let Ok(meta) = path.metadata() else {
+        return 0;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or(0)
+    }
+}
+
+fn read_with_quarantine<F>(
+    path: &Path,
+    bad_files: &std::collections::HashMap<String, i64>,
+    report: &mut ScanReport,
+    read_fn: F,
+) -> Option<SessionRecord>
+where
+    F: FnOnce(&Path) -> Result<SessionRecord>,
+{
+    let posix = path_to_posix(path);
+    let mtime_ns = file_mtime_ns(path);
+    if bad_files.get(&posix) == Some(&mtime_ns) {
+        report.record_quarantined();
+        return None;
+    }
+    match read_fn(path) {
+        Ok(rec) => {
+            if bad_files.contains_key(&posix) {
+                report.record_recovered(path);
+            }
+            Some(rec)
+        }
+        Err(err) => {
+            report.record_read_error(path, mtime_ns, &err.to_string());
+            None
+        }
+    }
+}
+
 fn dir_store_changed(store_db: &Path) -> f64 {
     let mut best = file_mtime_secs(store_db).unwrap_or(0.0);
     if let Some(parent) = store_db.parent() {
@@ -365,6 +415,18 @@ impl ScanProvider for AdapterScanProvider {
         max_bytes: u64,
         report: &mut ScanReport,
     ) -> Vec<SessionRecord> {
+        let empty = std::collections::HashMap::new();
+        self.collect_records_with_quarantine(sources, since, max_bytes, &empty, report)
+    }
+
+    fn collect_records_with_quarantine(
+        &self,
+        sources: &ScanSources,
+        since: DateTime<Utc>,
+        max_bytes: u64,
+        bad_files: &std::collections::HashMap<String, i64>,
+        report: &mut ScanReport,
+    ) -> Vec<SessionRecord> {
         let cutoff = since.timestamp() as f64;
         let mut records = Vec::new();
 
@@ -379,9 +441,10 @@ impl ScanProvider for AdapterScanProvider {
                     .is_some_and(is_codex_rollout)
             });
             for path in recent_files(paths, cutoff, max_bytes, report, default_changed) {
-                match adapter.read_file(&path, Some(home)) {
-                    Ok(rec) => records.push(rec),
-                    Err(_) => report.read_errors += 1,
+                if let Some(rec) =
+                    read_with_quarantine(&path, bad_files, report, |p| adapter.read_file(p, Some(home)))
+                {
+                    records.push(rec);
                 }
             }
         }
@@ -397,9 +460,10 @@ impl ScanProvider for AdapterScanProvider {
                     .is_some_and(|r| r.components().count() == 2)
             });
             for path in recent_files(paths, cutoff, max_bytes, report, default_changed) {
-                match adapter.read_file(&path) {
-                    Ok(rec) => records.push(rec),
-                    Err(_) => report.read_errors += 1,
+                if let Some(rec) =
+                    read_with_quarantine(&path, bad_files, report, |p| adapter.read_file(p))
+                {
+                    records.push(rec);
                 }
             }
         }
@@ -410,9 +474,10 @@ impl ScanProvider for AdapterScanProvider {
                 p.file_name().and_then(|n| n.to_str()) == Some("chat_history.jsonl")
             });
             for path in recent_files(paths, cutoff, max_bytes, report, default_changed) {
-                match adapter.read_file(&path) {
-                    Ok(rec) => records.push(rec),
-                    Err(_) => report.read_errors += 1,
+                if let Some(rec) =
+                    read_with_quarantine(&path, bad_files, report, |p| adapter.read_file(p))
+                {
+                    records.push(rec);
                 }
             }
         }
@@ -434,9 +499,10 @@ impl ScanProvider for AdapterScanProvider {
                         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
             });
             for path in recent_files(paths, cutoff, max_bytes, report, default_changed) {
-                match adapter.read_file(&path) {
-                    Ok(rec) => records.push(rec),
-                    Err(_) => report.read_errors += 1,
+                if let Some(rec) =
+                    read_with_quarantine(&path, bad_files, report, |p| adapter.read_file(p))
+                {
+                    records.push(rec);
                 }
             }
         }
@@ -447,9 +513,10 @@ impl ScanProvider for AdapterScanProvider {
                 p.file_name().and_then(|n| n.to_str()) == Some("transcript_full.jsonl")
             });
             for path in recent_files(paths, cutoff, max_bytes, report, default_changed) {
-                match adapter.read_file(&path) {
-                    Ok(rec) => records.push(rec),
-                    Err(_) => report.read_errors += 1,
+                if let Some(rec) =
+                    read_with_quarantine(&path, bad_files, report, |p| adapter.read_file(p))
+                {
+                    records.push(rec);
                 }
             }
         }
@@ -460,9 +527,10 @@ impl ScanProvider for AdapterScanProvider {
                 p.file_name().and_then(|n| n.to_str()) == Some("store.db")
             });
             for path in recent_files(paths, cutoff, max_bytes, report, dir_store_changed) {
-                match adapter.read_file(&path) {
-                    Ok(rec) => records.push(rec),
-                    Err(_) => report.read_errors += 1,
+                if let Some(rec) =
+                    read_with_quarantine(&path, bad_files, report, |p| adapter.read_file(p))
+                {
+                    records.push(rec);
                 }
             }
         }
@@ -484,9 +552,10 @@ impl ScanProvider for AdapterScanProvider {
                 !in_chat_store.contains(&stem)
             });
             for path in recent_files(paths, cutoff, max_bytes, report, default_changed) {
-                match adapter.read_file(&path) {
-                    Ok(rec) => records.push(rec),
-                    Err(_) => report.read_errors += 1,
+                if let Some(rec) =
+                    read_with_quarantine(&path, bad_files, report, |p| adapter.read_file(p))
+                {
+                    records.push(rec);
                 }
             }
         }
@@ -495,12 +564,21 @@ impl ScanProvider for AdapterScanProvider {
             let native = OpenClawNativeAdapter::new(root);
             let cutoff_ms = (cutoff * 1000.0) as i64;
             for (agent, db_path) in native.databases() {
-                let Ok(conn) = Connection::open_with_flags(
+                let db_posix = path_to_posix(&db_path);
+                let db_mtime = file_mtime_ns(&db_path);
+                if bad_files.get(&db_posix) == Some(&db_mtime) {
+                    report.record_quarantined();
+                    continue;
+                }
+                let conn = match Connection::open_with_flags(
                     &db_path,
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) else {
-                    report.read_errors += 1;
-                    continue;
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        report.record_read_error(&db_path, db_mtime, &err.to_string());
+                        continue;
+                    }
                 };
                 let _ = conn.execute_batch("PRAGMA query_only=1;");
                 let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
@@ -510,22 +588,42 @@ impl ScanProvider for AdapterScanProvider {
                 ) {
                     Ok(mut stmt) => match stmt.query_map([cutoff_ms], |r| r.get::<_, String>(0)) {
                         Ok(iter) => iter.filter_map(Result::ok).collect(),
-                        Err(_) => {
-                            report.read_errors += 1;
+                        Err(err) => {
+                            report.record_read_error(&db_path, db_mtime, &err.to_string());
                             continue;
                         }
                     },
-                    Err(_) => {
-                        report.read_errors += 1;
+                    Err(err) => {
+                        report.record_read_error(&db_path, db_mtime, &err.to_string());
                         continue;
                     }
                 };
+                if bad_files.contains_key(&db_posix) {
+                    report.record_recovered(&db_path);
+                }
                 for native_id in rows {
+                    let key_path = PathBuf::from(format!("{}#{agent}/{native_id}", db_path.display()));
+                    let key_posix = path_to_posix(&key_path);
+                    if bad_files.get(&key_posix) == Some(&db_mtime) {
+                        report.record_quarantined();
+                        continue;
+                    }
                     report.files_seen += 1;
                     match native.read_session(&db_path, &format!("{agent}/{native_id}")) {
-                        Ok(Some(rec)) => records.push(rec),
-                        Ok(None) => {}
-                        Err(_) => report.read_errors += 1,
+                        Ok(Some(rec)) => {
+                            if bad_files.contains_key(&key_posix) {
+                                report.record_recovered(&key_path);
+                            }
+                            records.push(rec);
+                        }
+                        Ok(None) => {
+                            if bad_files.contains_key(&key_posix) {
+                                report.record_recovered(&key_path);
+                            }
+                        }
+                        Err(err) => {
+                            report.record_read_error(&key_path, db_mtime, &err.to_string());
+                        }
                     }
                 }
             }
@@ -697,176 +795,357 @@ pub fn render_project_memory(
     (lines.len() > 1).then(|| lines.join("\n"))
 }
 
+/// Direct 2-level discovery for Cursor chat stores (`<root>/<ws_hash>/<sid>/store.db`),
+/// avoiding unbounded `WalkDir` traversal and filtering by `mtime >= min_recency`.
+pub fn discover_cursor_recent(root: &Path, min_recency: f64) -> Vec<(PathBuf, f64, u64)> {
+    let mut recent = Vec::new();
+    let Ok(ws_entries) = std::fs::read_dir(root) else {
+        return recent;
+    };
+    for ws_entry in ws_entries.flatten() {
+        let ws_path = ws_entry.path();
+        if !ws_path.is_dir() {
+            continue;
+        }
+        let Ok(sid_entries) = std::fs::read_dir(&ws_path) else {
+            continue;
+        };
+        for sid_entry in sid_entries.flatten() {
+            let store_db = sid_entry.path().join("store.db");
+            let Ok(meta) = store_db.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let recency = dir_store_changed(&store_db);
+            if recency < min_recency {
+                continue;
+            }
+            recent.push((store_db, recency, meta.len()));
+        }
+    }
+    recent.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    recent
+}
+
+/// Direct discovery for Cursor CLI transcripts (`<root>/<project>/agent-transcripts/*.jsonl`
+/// and `<root>/<project>/agent-transcripts/<sid>/*.jsonl`), avoiding `WalkDir` into unrelated
+/// folders (`terminals/`, `mcps/`, etc.) and filtering by `mtime >= min_recency`.
+pub fn discover_cursor_cli_recent(root: &Path, min_recency: f64) -> Vec<(PathBuf, f64, u64)> {
+    let mut recent = Vec::new();
+    let Ok(project_entries) = std::fs::read_dir(root) else {
+        return recent;
+    };
+    for proj_entry in project_entries.flatten() {
+        let transcripts_dir = proj_entry.path().join("agent-transcripts");
+        let Ok(entries) = std::fs::read_dir(&transcripts_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    if let Ok(meta) = path.metadata() {
+                        if let Some(recency) = file_mtime_secs(&path) {
+                            if recency >= min_recency {
+                                recent.push((path, recency, meta.len()));
+                            }
+                        }
+                    }
+                }
+            } else if ft.is_dir() {
+                let Ok(nested) = std::fs::read_dir(&path) else {
+                    continue;
+                };
+                for sub in nested.flatten() {
+                    let sub_path = sub.path();
+                    if sub_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let Ok(meta) = sub_path.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    if let Some(recency) = file_mtime_secs(&sub_path) {
+                        if recency >= min_recency {
+                            recent.push((sub_path, recency, meta.len()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    recent.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    recent
+}
+
+fn parse_ascii_digits_u32(s: &str, expected_len: usize) -> Option<u32> {
+    if s.len() != expected_len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+/// Depth-pruned discovery for Muse sessions (`<root>/YYYY/MM/DD/<sid>/session.jsonl`).
+/// Skips dotfiles in the first 4 components and prunes date directories strictly older than
+/// `(min_recency - 48h)` to safely cover timezone offsets and year boundaries.
+pub fn discover_muse_recent(root: &Path, min_recency: f64) -> Vec<(PathBuf, f64, u64)> {
+    use chrono::Datelike;
+
+    let cutoff_date = if min_recency > 0.0 {
+        DateTime::<Utc>::from_timestamp(min_recency as i64, 0)
+            .map(|dt| (dt - chrono::Duration::hours(48)).date_naive())
+    } else {
+        None
+    };
+
+    let mut recent = Vec::new();
+    let Ok(year_entries) = std::fs::read_dir(root) else {
+        return recent;
+    };
+    for y_entry in year_entries.flatten() {
+        let y_name = y_entry.file_name();
+        let y_str = y_name.to_string_lossy();
+        if y_str.starts_with('.') {
+            continue;
+        }
+        let y_path = y_entry.path();
+        if !y_path.is_dir() {
+            continue;
+        }
+        let parsed_year = parse_ascii_digits_u32(&y_str, 4).map(|y| y as i32);
+        if let (Some(y), Some(cutoff)) = (parsed_year, cutoff_date) {
+            if y < cutoff.year() {
+                continue;
+            }
+        }
+        let Ok(month_entries) = std::fs::read_dir(&y_path) else {
+            continue;
+        };
+        for m_entry in month_entries.flatten() {
+            let m_name = m_entry.file_name();
+            let m_str = m_name.to_string_lossy();
+            if m_str.starts_with('.') {
+                continue;
+            }
+            let m_path = m_entry.path();
+            if !m_path.is_dir() {
+                continue;
+            }
+            let parsed_month = parse_ascii_digits_u32(&m_str, 2);
+            if let (Some(y), Some(m), Some(cutoff)) = (parsed_year, parsed_month, cutoff_date) {
+                if (y, m) < (cutoff.year(), cutoff.month()) {
+                    continue;
+                }
+            }
+            let Ok(day_entries) = std::fs::read_dir(&m_path) else {
+                continue;
+            };
+            for d_entry in day_entries.flatten() {
+                let d_name = d_entry.file_name();
+                let d_str = d_name.to_string_lossy();
+                if d_str.starts_with('.') {
+                    continue;
+                }
+                let d_path = d_entry.path();
+                if !d_path.is_dir() {
+                    continue;
+                }
+                let parsed_day = parse_ascii_digits_u32(&d_str, 2);
+                if let (Some(y), Some(m), Some(d), Some(cutoff)) =
+                    (parsed_year, parsed_month, parsed_day, cutoff_date)
+                {
+                    if let Some(dir_date) = chrono::NaiveDate::from_ymd_opt(y, m, d) {
+                        if dir_date < cutoff {
+                            continue;
+                        }
+                    }
+                }
+                let Ok(sid_entries) = std::fs::read_dir(&d_path) else {
+                    continue;
+                };
+                for s_entry in sid_entries.flatten() {
+                    let s_name = s_entry.file_name();
+                    if s_name.to_string_lossy().starts_with('.') {
+                        continue;
+                    }
+                    let session_file = s_entry.path().join("session.jsonl");
+                    let Ok(meta) = session_file.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    if let Some(recency) = file_mtime_secs(&session_file) {
+                        if recency >= min_recency {
+                            recent.push((session_file, recency, meta.len()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    recent.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    recent
+}
+
 /// Callback for `session-start-hook`: find extra recent candidates matching Python's
 /// `antigravity` indexed lookup plus `OPENING_FINDERS` (`cursor`, `cursor-cli`, `muse`),
-/// filtering by `mtime >= min_recency` BEFORE opening or parsing any file.
+/// running all four concurrently via `std::thread::scope` with depth-pruned `read_dir`
+/// and `mtime >= min_recency` filtering BEFORE opening or parsing any file.
 /// (`claude`, `codex`, and `grok` are already scanned in `s2m_state::session_start::previous_sessions`.)
 pub fn find_extra_hook_candidates(
     session_roots: &BTreeMap<String, PathBuf>,
     workspace: &Path,
     min_recency: f64,
 ) -> Vec<Candidate> {
-    let mut out = Vec::new();
     let target_ws = resolve_non_strict(workspace);
-
     let matches_ws = |record: &SessionRecord| -> bool {
         let Some(cwd) = record.cwd.as_ref() else {
             return false;
         };
-        let rec_ws = resolve_non_strict(cwd);
-        rec_ws == target_ws || rec_ws.starts_with(&target_ws) || target_ws.starts_with(&rec_ws)
+        resolve_non_strict(cwd) == target_ws
     };
+    let max_bytes = s2m_state::session_start::MAX_PARSE_BYTES;
 
-    // Antigravity: use indexed conversation_summaries.db (never walk 10k transcript files)
-    if let Some(root) = session_roots.get("antigravity").filter(|r| r.exists()) {
-        for session_id in s2m_adapters::conversations_of(root, workspace, 8) {
-            let path = s2m_adapters::transcript_path(root, &session_id);
-            let Ok(meta) = path.metadata() else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let recency = file_mtime_secs(&path).unwrap_or(0.0);
-            if recency < min_recency {
-                continue;
-            }
-            out.push(Candidate {
-                tool: "antigravity".to_string(),
-                session_id,
-                path,
-                recency,
-                size: meta.len(),
-                record: None,
-            });
-        }
-    }
-
-    // Cursor chat stores: filter by mtime BEFORE opening store.db
-    if let Some(root) = session_roots.get("cursor").filter(|r| r.is_dir()) {
-        let adapter = CursorAdapter::new(root);
-        let mut recent: Vec<(PathBuf, f64, u64)> = walk_matching(root, |p| {
-            p.file_name().and_then(|n| n.to_str()) == Some("store.db")
-        })
-        .into_iter()
-        .filter_map(|p| {
-            let recency = dir_store_changed(&p);
-            if recency < min_recency {
-                return None;
-            }
-            let size = p.metadata().map(|m| m.len()).unwrap_or(0);
-            Some((p, recency, size))
-        })
-        .collect();
-        recent.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let mut matched = 0usize;
-        for (path, recency, size) in recent {
-            if matched >= 4 {
-                break;
-            }
-            if let Ok(record) = adapter.read_file(&path) {
-                if matches_ws(&record) {
-                    out.push(Candidate {
-                        tool: record.tool.clone(),
-                        session_id: record.session_id.clone(),
+    let (ag_res, cur_res, cli_res, muse_res) = std::thread::scope(|scope| {
+        let ag_handle = scope.spawn(|| {
+            let mut local = Vec::new();
+            if let Some(root) = session_roots.get("antigravity").filter(|r| r.exists()) {
+                for session_id in s2m_adapters::conversations_of(root, workspace, 8) {
+                    let path = s2m_adapters::transcript_path(root, &session_id);
+                    let Ok(meta) = path.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let recency = file_mtime_secs(&path).unwrap_or(0.0);
+                    if recency < min_recency {
+                        continue;
+                    }
+                    local.push(Candidate {
+                        tool: "antigravity".to_string(),
+                        session_id,
                         path,
                         recency,
-                        size,
-                        record: Some(record),
+                        size: meta.len(),
+                        record: None,
                     });
-                    matched += 1;
+                }
+            }
+            local
+        });
+
+        let cur_handle = scope.spawn(|| {
+            let mut local = Vec::new();
+            if let Some(root) = session_roots.get("cursor").filter(|r| r.is_dir()) {
+                let adapter = CursorAdapter::new(root);
+                let mut matched = 0usize;
+                for (path, recency, size) in discover_cursor_recent(root, min_recency)
+                    .into_iter()
+                    .filter(|(_, _, sz)| *sz <= max_bytes)
+                    .take(s2m_state::session_start::MAX_OPENED_SESSIONS)
+                {
+                    if matched >= 4 {
+                        break;
+                    }
+                    if let Ok(record) = adapter.read_file(&path) {
+                        if matches_ws(&record) {
+                            local.push(Candidate {
+                                tool: record.tool.clone(),
+                                session_id: record.session_id.clone(),
+                                path,
+                                recency,
+                                size,
+                                record: Some(record),
+                            });
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+            local
+        });
+
+        let cli_handle = scope.spawn(|| {
+            let mut local = Vec::new();
+            if let Some(root) = session_roots.get("cursor-cli").filter(|r| r.is_dir()) {
+                let adapter = CursorCliAdapter::new(root);
+                let mut matched = 0usize;
+                for (path, recency, size) in discover_cursor_cli_recent(root, min_recency)
+                    .into_iter()
+                    .filter(|(_, _, sz)| *sz <= max_bytes)
+                    .take(s2m_state::session_start::MAX_OPENED_SESSIONS)
+                {
+                    if matched >= 4 {
+                        break;
+                    }
+                    if let Ok(record) = adapter.read_file(&path) {
+                        if matches_ws(&record) {
+                            local.push(Candidate {
+                                tool: record.tool.clone(),
+                                session_id: record.session_id.clone(),
+                                path,
+                                recency,
+                                size,
+                                record: Some(record),
+                            });
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+            local
+        });
+
+        let mut muse_local = Vec::new();
+        if let Some(root) = session_roots.get("muse").filter(|r| r.is_dir()) {
+            let adapter = MuseAdapter::new(root);
+            let mut matched = 0usize;
+            for (path, recency, size) in discover_muse_recent(root, min_recency)
+                .into_iter()
+                .filter(|(_, _, sz)| *sz <= max_bytes)
+                .take(s2m_state::session_start::MAX_OPENED_SESSIONS)
+            {
+                if matched >= 4 {
+                    break;
+                }
+                if let Ok(record) = adapter.read_file(&path) {
+                    if matches_ws(&record) {
+                        muse_local.push(Candidate {
+                            tool: record.tool.clone(),
+                            session_id: record.session_id.clone(),
+                            path,
+                            recency,
+                            size,
+                            record: Some(record),
+                        });
+                        matched += 1;
+                    }
                 }
             }
         }
-    }
 
-    // Cursor CLI transcripts: filter by mtime BEFORE reading JSONL
-    if let Some(root) = session_roots.get("cursor-cli").filter(|r| r.is_dir()) {
-        let adapter = CursorCliAdapter::new(root);
-        let mut recent: Vec<(PathBuf, f64, u64)> = walk_matching(root, |p| {
-            p.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                && p.components().any(|c| c.as_os_str() == "agent-transcripts")
-        })
-        .into_iter()
-        .filter_map(|p| {
-            let meta = p.metadata().ok()?;
-            let recency = file_mtime_secs(&p)?;
-            if recency < min_recency {
-                return None;
-            }
-            Some((p, recency, meta.len()))
-        })
-        .collect();
-        recent.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let mut matched = 0usize;
-        for (path, recency, size) in recent {
-            if matched >= 4 {
-                break;
-            }
-            if let Ok(record) = adapter.read_file(&path) {
-                if matches_ws(&record) {
-                    out.push(Candidate {
-                        tool: record.tool.clone(),
-                        session_id: record.session_id.clone(),
-                        path,
-                        recency,
-                        size,
-                        record: Some(record),
-                    });
-                    matched += 1;
-                }
-            }
-        }
-    }
+        (
+            ag_handle.join().unwrap_or_default(),
+            cur_handle.join().unwrap_or_default(),
+            cli_handle.join().unwrap_or_default(),
+            muse_local,
+        )
+    });
 
-    // Muse sessions: filter by mtime BEFORE reading JSONL
-    if let Some(root) = session_roots.get("muse").filter(|r| r.is_dir()) {
-        let adapter = MuseAdapter::new(root);
-        let mut recent: Vec<(PathBuf, f64, u64)> = walk_matching(root, |p| {
-            if p.file_name().and_then(|n| n.to_str()) != Some("session.jsonl") {
-                return false;
-            }
-            let Ok(rel) = p.strip_prefix(root) else {
-                return false;
-            };
-            let parts: Vec<_> = rel.components().collect();
-            parts.len() == 5
-                && !parts
-                    .iter()
-                    .take(4)
-                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-        })
-        .into_iter()
-        .filter_map(|p| {
-            let meta = p.metadata().ok()?;
-            let recency = file_mtime_secs(&p)?;
-            if recency < min_recency {
-                return None;
-            }
-            Some((p, recency, meta.len()))
-        })
-        .collect();
-        recent.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let mut matched = 0usize;
-        for (path, recency, size) in recent {
-            if matched >= 4 {
-                break;
-            }
-            if let Ok(record) = adapter.read_file(&path) {
-                if matches_ws(&record) {
-                    out.push(Candidate {
-                        tool: record.tool.clone(),
-                        session_id: record.session_id.clone(),
-                        path,
-                        recency,
-                        size,
-                        record: Some(record),
-                    });
-                    matched += 1;
-                }
-            }
-        }
-    }
-
+    // Deterministic assembly order: antigravity, cursor, cursor-cli, muse.
+    let mut out = Vec::with_capacity(ag_res.len() + cur_res.len() + cli_res.len() + muse_res.len());
+    out.extend(ag_res);
+    out.extend(cur_res);
+    out.extend(cli_res);
+    out.extend(muse_res);
     out
 }

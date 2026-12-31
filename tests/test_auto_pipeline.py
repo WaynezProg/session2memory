@@ -1965,7 +1965,18 @@ def test_cli_run_rejects_an_unknown_step(machine: Machine) -> None:
 
 
 def test_cli_dry_run_scan_reads_only_the_redirected_home(machine: Machine) -> None:
+    import sqlite3
+
     machine.five_sessions()
+    # Keep the synthetic OpenClaw native window inside the CLI's default 30-day scan window.
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    oc_db = machine.agents / "kurisu" / "agent" / "openclaw-agent.sqlite"
+    with sqlite3.connect(oc_db) as con:
+        con.execute(
+            "UPDATE session_windows SET created_at=?, updated_at=?, transcript_updated_at=?",
+            (now_ms, now_ms, now_ms),
+        )
+        con.execute("UPDATE transcript_events SET created_at=?", (now_ms,))
     assert Path("~/.codex/sessions").expanduser() == machine.main
     store = machine.store_dir.as_posix()
 

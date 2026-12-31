@@ -1,30 +1,69 @@
 //! Persistent NDJSON daemon for `session2memory auto serve`.
 //!
-//! Keeps a warm read-only `AutoStore` (with cached `MmapSearchIndex`) open across
-//! requests while opening writable handles only for the duration of mutations.
+//! Keeps a warm read-only `AutoStore` (with cached `MmapSearchIndex`, `MmapVectorIndex`,
+//! and idle-TTL `LocalOnnxReranker`) open across requests while opening writable handles
+//! only for the duration of mutations.
 //! Matches `apps/mac/Sources/S2MConsole/Backend.swift`'s `PersistentConsole` protocol:
-//! - Request line:  `{"id": <u64>, "args": ["memories", "--scope", "coding"]}`
-//! - Response line: `{"id": <u64>, "ok": true, "data": ...}` or `{"id": <u64>, "ok": false, "error": "..."}`
+//! - Request line:  `{"id": <any JSON>, "args": ["memories", "--scope", "coding"]}`
+//! - Response line: `{"id": <same>, "ok": true, "data": ...}` or `{"id": <same>, "ok": false, "error": "..."}`
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use clap::Parser;
+use clap::{ArgAction, Parser};
 use s2m_auto::console;
 use s2m_auto::run::DB_NAME as AUTO_DB_NAME;
-use s2m_auto::AutoStore;
+use s2m_auto::scope::Reader;
+use s2m_auto::semantic::{
+    embed_model_name_from_env, load_embedder, load_reranker, semantic_search_with_engines,
+    Reranker, RERANK_POOL,
+};
+use s2m_auto::{AutoStore, MmapVectorIndex};
 use s2m_core::models::{expand_user, path_to_posix};
+use s2m_core::workspace::resolve_non_strict;
 use serde_json::{json, Value};
 
 use crate::cli::ConsoleCliArgs;
 use crate::commands::{execute_console_view, ConsoleArgs};
 use crate::common::{CONSOLE_VIEWS, CONSOLE_WRITES};
 
+pub const RERANKER_IDLE_TTL: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Parser)]
 #[command(name = "console", no_binary_name = false)]
 struct ServeConsoleParser {
     #[command(flatten)]
     args: ConsoleCliArgs,
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "semantic-search", no_binary_name = false)]
+struct ServeSemanticSearchParser {
+    #[arg(long = "query")]
+    query: Option<String>,
+    #[arg(long = "project")]
+    project: Option<String>,
+    #[arg(long = "scope")]
+    scope: Option<String>,
+    #[arg(long = "limit", default_value_t = 8)]
+    limit: usize,
+    #[arg(long = "rerank", action = ArgAction::SetTrue, overrides_with = "no_rerank")]
+    rerank: bool,
+    #[arg(long = "no-rerank", action = ArgAction::SetTrue, overrides_with = "rerank")]
+    no_rerank: bool,
+}
+
+struct CachedReranker {
+    model: String,
+    reranker: Box<dyn Reranker>,
+    last_used: Instant,
+}
+
+struct CachedVectorIndex {
+    model: String,
+    rev: i64,
+    index: MmapVectorIndex,
 }
 
 /// Persistent session state shared across NDJSON requests.
@@ -34,6 +73,8 @@ pub struct ServeSession {
     ro_store: Option<AutoStore>,
     #[cfg(unix)]
     ro_inode: Option<(u64, u64)>,
+    cached_vec: Option<CachedVectorIndex>,
+    cached_reranker: Option<CachedReranker>,
 }
 
 impl ServeSession {
@@ -46,12 +87,23 @@ impl ServeSession {
             ro_store: None,
             #[cfg(unix)]
             ro_inode: None,
+            cached_vec: None,
+            cached_reranker: None,
+        }
+    }
+
+    fn maybe_expire_reranker(&mut self) {
+        if let Some(ref entry) = self.cached_reranker {
+            if entry.last_used.elapsed() >= RERANKER_IDLE_TTL {
+                self.cached_reranker = None;
+            }
         }
     }
 
     fn ensure_ro_store(&mut self) -> Result<&AutoStore, String> {
         let Ok(meta) = std::fs::metadata(&self.db_path) else {
             self.ro_store = None;
+            self.cached_vec = None;
             #[cfg(unix)]
             {
                 self.ro_inode = None;
@@ -63,6 +115,7 @@ impl ServeSession {
         };
         if !meta.is_file() {
             self.ro_store = None;
+            self.cached_vec = None;
             #[cfg(unix)]
             {
                 self.ro_inode = None;
@@ -80,6 +133,7 @@ impl ServeSession {
         #[cfg(unix)]
         if self.ro_store.is_some() && self.ro_inode != current_inode {
             self.ro_store = None;
+            self.cached_vec = None;
             self.ro_inode = None;
         }
         if self.ro_store.is_none() {
@@ -98,8 +152,157 @@ impl ServeSession {
         }
     }
 
+    fn handle_semantic_search(&mut self, id: &Value, argv: &[String]) -> Value {
+        let parsed = match ServeSemanticSearchParser::try_parse_from(argv) {
+            Ok(p) => p,
+            Err(err) => return err_response(id, &err.to_string()),
+        };
+        let Some(query) = parsed.query.filter(|q| !q.trim().is_empty()) else {
+            return err_response(id, "semantic-search needs --query");
+        };
+        let reader = match parsed.scope.as_deref() {
+            None | Some("coding") => Reader::Coding,
+            Some("openclaw") => Reader::Openclaw,
+            Some(other) => return err_response(id, &format!("unknown scope {other}")),
+        };
+        let project = parsed
+            .project
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| path_to_posix(&resolve_non_strict(&expand_user(Path::new(p)))));
+        let use_rerank = !parsed.no_rerank;
+        let model_name = embed_model_name_from_env();
+
+        if let Err(err) = self.ensure_ro_store() {
+            return err_response(id, &err);
+        }
+        let store_dir = self.store_dir.clone();
+
+        let (has_vectors, current_rev) = match self.ro_store.as_ref() {
+            Some(ro) => (
+                ro.has_vectors(&model_name, project.as_deref(), reader)
+                    .unwrap_or(false),
+                ro.connection()
+                    .query_row(
+                        "SELECT val FROM auto_stats WHERE key='vectors_rev'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok(),
+            ),
+            None => return err_response(id, "store unavailable"),
+        };
+
+        // Refresh cached MmapVectorIndex if stale or missing.
+        if let Some(rev) = current_rev {
+            let need_reload = self
+                .cached_vec
+                .as_ref()
+                .is_none_or(|c| c.model != model_name || c.rev != rev);
+            if need_reload {
+                let idx_path = s2m_index::s2mv::vector_index_path(&store_dir, &model_name);
+                self.cached_vec = MmapVectorIndex::open_if_fresh(&idx_path, rev).map(|index| {
+                    CachedVectorIndex {
+                        model: model_name.clone(),
+                        rev,
+                        index,
+                    }
+                });
+            }
+        } else {
+            self.cached_vec = None;
+        }
+
+        let hits = if has_vectors {
+            let embedder = load_embedder(None).ok().flatten();
+            if let Some(embedder) = embedder {
+                if use_rerank {
+                    let rerank_model = std::env::var("SESSION2MEMORY_RERANK_MODEL")
+                        .ok()
+                        .filter(|s| !s.is_empty());
+                    let model_key = rerank_model.clone().unwrap_or_default();
+                    let need_load = self
+                        .cached_reranker
+                        .as_ref()
+                        .is_none_or(|c| c.model != model_key);
+                    if need_load {
+                        if let Ok(Some(loaded)) = load_reranker(rerank_model.as_deref()) {
+                            self.cached_reranker = Some(CachedReranker {
+                                model: model_key,
+                                reranker: loaded,
+                                last_used: Instant::now(),
+                            });
+                        }
+                    }
+                }
+                if use_rerank {
+                    if let Some(entry) = self.cached_reranker.as_mut() {
+                        entry.last_used = Instant::now();
+                    }
+                }
+                let cached_vec_ref = self
+                    .cached_vec
+                    .as_ref()
+                    .filter(|c| c.model == model_name && Some(c.rev) == current_rev)
+                    .map(|c| &c.index);
+                let cached_rerank_ref = if use_rerank {
+                    self.cached_reranker.as_ref().map(|c| c.reranker.as_ref())
+                } else {
+                    None
+                };
+                match self.ro_store.as_ref() {
+                    Some(ro) => semantic_search_with_engines(
+                        ro,
+                        &query,
+                        embedder.as_ref(),
+                        None,
+                        project.as_deref(),
+                        reader,
+                        parsed.limit,
+                        RERANK_POOL,
+                        cached_vec_ref,
+                        cached_rerank_ref,
+                    )
+                    .ok()
+                    .flatten(),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(ro) = self.ro_store.as_ref() else {
+            return err_response(id, "store unavailable");
+        };
+        let final_hits = match hits {
+            Some(h) => h,
+            None => match ro.search(&query, project.as_deref(), reader, parsed.limit) {
+                Ok(h) => h,
+                Err(err) => return err_response(id, &err.to_string()),
+            },
+        };
+        ro.shrink_memory();
+        let data: Vec<Value> = final_hits
+            .into_iter()
+            .map(|h| {
+                json!({
+                    "kind": h.kind,
+                    "ref": h.reference,
+                    "project": h.project,
+                    "text": h.text,
+                })
+            })
+            .collect();
+        json!({ "id": id, "ok": true, "data": data })
+    }
+
     /// Handle a single decoded NDJSON request line and return the JSON response object.
     pub fn handle_line(&mut self, line: &str) -> Value {
+        self.maybe_expire_reranker();
+
         let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(err) => {
@@ -122,6 +325,25 @@ impl ServeSession {
                 None => return err_response(&id, "`args` entries must be strings"),
             }
         }
+
+        // Phase 5 RPC views handled directly by the daemon.
+        if let Some(first) = argv.get(1).map(String::as_str) {
+            if first == "unload-reranker" {
+                let was_loaded = self.cached_reranker.take().is_some();
+                return json!({
+                    "id": id,
+                    "ok": true,
+                    "data": { "unloaded": true, "was_loaded": was_loaded },
+                });
+            }
+            if first == "semantic-search" {
+                let mut sub_argv = Vec::with_capacity(argv.len().saturating_sub(1));
+                sub_argv.push("semantic-search".to_string());
+                sub_argv.extend(argv.into_iter().skip(2));
+                return self.handle_semantic_search(&id, &sub_argv);
+            }
+        }
+
         let parsed = match ServeConsoleParser::try_parse_from(&argv) {
             Ok(p) => p.args,
             Err(err) => return err_response(&id, &err.to_string()),
@@ -180,6 +402,7 @@ impl ServeSession {
                         let res = execute_console_view(&rw, &store_dir, &c_args);
                         rw.shrink_memory();
                         drop(rw);
+                        self.cached_vec = None;
                         if let Some(ro) = self.ro_store.as_ref() {
                             ro.shrink_memory();
                         }

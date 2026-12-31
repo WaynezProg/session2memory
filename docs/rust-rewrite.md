@@ -449,3 +449,99 @@ Phase 4 補齊 Rust 端動態 ONNX Cross-Encoder Reranker、切換 Claude Code `
   ```bash
   cp -p ~/.claude/settings.json.bak-s2m-rust ~/.claude/settings.json
   ```
+
+## 9. Phase 5: Dreaming, Latency & Quarantine Optimizations
+
+Phase 5 補上壞檔隔離（防止單一損毀 session 卡死 `LAST_SCAN_KEY`）、將 `session-start-hook` 壓進 `<200 ms`、消除首次 `auto export` 的 APFS overhead（讓 `benchmark.py` 達 **12/12 PASS ≥2.0x**）、為 `auto serve` 加入可重用且帶 120s idle TTL 的 `LocalOnnxReranker`，並完成夜間「做夢」reconcile 參數與 HKS `derived_cache` 預熱。
+
+### 優化項目與實測診斷
+
+- **`scan` 壞檔隔離（`s2m-auto/src/scan.rs`、`run.rs`、`s2m-cli/src/auto_bridge.rs`）**：
+  - 新增 `SCAN_BAD_FILES_KEY = "scan_bad_files"`（儲存 `{path: mtime_ns}`，上限 `MAX_BAD_FILES = 500` 保留最新 `mtime_ns`）、`error_paths`（上限 `MAX_ERROR_PATHS = 20`）、`quarantined_errors`，並支援 `openclaw-native` per-session 隔離。
+  - 檔案損毀且 `mtime_ns` 未變時直接跳過（計入 `quarantined_errors` 而非 `read_errors`），讓 `LAST_SCAN_KEY` 得以在 `read_errors == 0` 時正常推進；`mtime_ns` 改變時自動重試，恢復後清除該筆記錄；`dry_run` 絕不寫入 DB/meta。
+  - **實機 `--dry-run --step scan --json` 診斷**（`rc=0`，`68,696.0 ms`，DB `size` / `mtime_ns` 未變）：抓出自 `2026-12-26T19:30:05+00:00` 起卡住 `LAST_SCAN_KEY` 的唯一罪魁（`read_errors: 1`，`files_seen: 3063`，`sessions_new: 550`，`sessions_updated: 23`，`sessions_unchanged: 2488`，`by_tool: {"claude": 108, "codex": 199, "grok": 18, "openclaw-native": 248}`）：
+    `/Users/waynetu/.codex/sessions/2026/12/27/rollout-2026-12-27T07-40-03-01a2b4b9-c203-7e62-a3b7-a9d8367f00cc.jsonl`（第 14 行格式損毀）。
+  - 隔離 `.jsonl.zst` 損毀檔端對端驗證：第 1 次 `read_errors=1, len(error_paths)=1` → 第 2 次 `read_errors=0, quarantined_errors=1`。
+- **`session-start-hook` 延遲優化（`s2m-state/src/session_start.rs`、`s2m-cli/src/auto_bridge.rs`）**：
+  - `muse` 改為 depth-pruned `fs::read_dir`（`<root>/YYYY/MM/DD/<sid>/session.jsonl`，略過 dotfile，剪枝嚴格早於 `cutoff - 48h` 以保護時區與跨年邊界如 `2026-12-31` → `2027-01-01`）。
+  - `cursor`（2 層 `store.db`）與 `cursor-cli`（`agent-transcripts/*.jsonl` 與巢狀 `<sid>/*.jsonl`）移除無界 `WalkDir`，並與 `antigravity`/`muse` 透過 `std::thread::scope` 並行走訪（`s2m-state` 的 `claude`/`codex`/`grok`/`extra` 亦改為並行）；`--openclaw-state-dir` 本身僅增加約 **`3.0 ms`**（先前 `+650 ms` 為冷快取／背景雜訊）。
+  - 加上 Python 對齊的 `MAX_OPENED_SESSIONS = 8`、`MAX_PARSE_BYTES` 過濾與精確 `resolve_non_strict(cwd) == target_ws` 比對。
+  - **延遲進展**（1 warmup + 5 runs 中位數，隔離 `--seen-dir`，`json_eq=True`）：從初始 `8,708 / 10,132 ms` → Phase 4 `1,328.5 / 1,977.7 ms` → **Phase 5 post-#136 `182.8 / 196.0 ms`**：
+
+| Variant | Parity | PY Wall / CPU / RSS | RS Wall / CPU / RSS | Speedup | RSS Ratio |
+|---|---|---|---|---:|---:|
+| `session-start-hook`（無 openclaw） | `json_eq=True` | `323.2 ms` / `270 ms` / `42.73 MB` | **`182.8 ms`** / `250 ms` / `26.25 MB` | **1.77x** | **1.63x** |
+| `session-start-hook`（含 openclaw） | `json_eq=True` | `562.6 ms` / `380 ms` / `42.77 MB` | **`196.0 ms`** / `260 ms` / `26.19 MB` | **2.87x** | **1.63x** |
+
+- **首次 `auto export` APFS 優化（`s2m-auto/src/export.rs`）**：
+  - 目標檔尚不存在時直接 `fs::write`（既有的覆寫仍保留原子 temp+rename）；`rayon` pool 上限為 `bounded_threads().clamp(1, 4)`。
+  - `auto export initial`（3k sess / 50 proj）從 `289.5 ms / 900.0 ms CPU / 1.51x` 進步至 **`157.8 ms / 370.0 ms CPU / 2.45x`（3.00x 省 RAM）**，`benchmark.py` 達成 **12/12 PASS ≥2.0x**。
+- **`auto serve` 常駐 `LocalOnnxReranker`（`s2m-cli/src/serve.rs`、`s2m-auto/src/semantic.rs`）**：
+  - 新增 `RERANKER_IDLE_TTL = 120s`、`cached_vec`（DB `(dev, ino)` 變更、寫入或 `vectors_rev` 變動時自動失效），並新增 `semantic-search` 與 `unload-reranker` RPC。
+  - 實測 44,897 × 3072d（mock embed）：cold `5,049.9 ms`（`1,004.45 MB`）→ warm **`2,916.9 ms`**（**1.73x**，`1,419.20 MB`）；呼叫 `unload-reranker`（`198.3 ms`）後 **`RSS 1,419.20 → 510.97 MB`**（釋放約 **908 MB**）。
+- **夜間「做夢」reconcile 調校（保留 `SESSION2MEMORY_AUTO_CURATE_SCOPE=all`）**：
+  - `scripts/nightly-auto.sh` 預設值調整為 `SESSION2MEMORY_AUTO_MAX_RECONCILE_CALLS=20`（原 `5`）與 `SESSION2MEMORY_AUTO_MAX_RETOPIC_CALLS=12`（原 `6`）。
+  - 備份 `~/Library/LaunchAgents/com.waynetu.session2memory-auto.plist` → `.bak-s2m-reconcile`，寫入上述兩組 env vars（保留 `CURATE_SCOPE=all`、`MAX_LLM_CALLS=80`），`plutil -lint` OK，並完成 `bootout` / `bootstrap` 重載（`launchctl list` 顯示 `- 0 com.waynetu.session2memory-auto`）。
+- **HKS `derived_cache` 預熱與乾跑檢查（零修改 `Hybrid-Knowledge-System` 原始碼）**：
+  - `ks-session-memory`：`graph=1, wiki_page=244, page_tree=244`，`PRAGMA quick_check: ok`，`ks query "session2memory" --writeback=no` 為 **`1,252.1 ms`**（baseline `1,208.8 ms`）。
+  - `ks-session-knowledge`：`graph=1, wiki_page=19,137, page_tree=19,096`，`PRAGMA quick_check: ok`，`ks query "session2memory" --writeback=no` 從 **`9,255.1 ms` 降至 `3,846.8 ms`（2.41x 加速）**。
+  - `ks update ~/.local/share/session2memory/store/memory --prune --dry-run`：`rc=0`，`12,444.0 ms`（`unchanged=0, stale=19,058, new=17,890, missing=37, planned=36,985`；下次正式 nightly update 將規劃 36,985 筆）。
+
+### Phase 5 Bug Hunt 與驗證總表
+
+審計共抓出 **2 項問題（1 HIGH、1 MEDIUM）**，全數修正並複驗（0 open bugs）：
+- **[HIGH FIXED]** `auto_bridge.rs:604-628`：`openclaw-native` per-session 迴圈補上 `bad_files.get(&key_posix) == Some(&db_mtime)` 前置檢查與恢復後的 `record_recovered(&key_path)`，避免單一損毀 `event_zstd` 永久卡住 `LAST_SCAN_KEY`。
+- **[MEDIUM FIXED]** `auto_bridge.rs:1007-1115`：`find_extra_hook_candidates` 的 `matches_ws` 收緊為精確 `resolve_non_strict(cwd) == target_ws`（對齊 Python `_same`），並於 `.take(MAX_OPENED_SESSIONS)` 前加上 `size <= MAX_PARSE_BYTES` 過濾。
+
+| 驗證命令 | 結果 |
+|---|---|
+| `cargo test --workspace --manifest-path rust/Cargo.toml --quiet` | **78 passed, 0 failed**（`s2m-core`: 12, `s2m-index`: 5, `s2m-adapters`: 19, `s2m-state`: 12, `s2m-auto`: 21, `s2m-cli`: 9） |
+| `cargo clippy --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings` | **0 warnings, 0 errors** |
+| `cargo build --release --manifest-path rust/Cargo.toml` | **0 warnings, 0 errors**（**`9.41 MB`** stripped, fat LTO，較 Python `247.36 MB` 小 **26.3x / -96.2%**） |
+| `uv run python rust/tests/parity_harness.py` | **45 PASS, 0 FAIL** |
+| `uv run python rust/tests/benchmark.py` | **12/12 PASS ≥2.0x**（見下表） |
+| `uv run pytest -q` | **651 passed, 0 failed**（已修復 `tests/test_console.py` 與 `tests/test_auto_pipeline.py` 日期漂移；2 個上游 click/typer deprecation warnings） |
+| `uv run ruff check .` | **0 errors** |
+| `uv run mypy src/session2memory` | **0 errors**（70 source files） |
+
+### Phase 5 Synthetic Benchmark（`rust/tests/benchmark.py` — 12/12 PASS ≥2.0x）
+
+- **Footprint**：Python `247.36 MB`（`.venv` `245.68` + `src/session2memory` `1.68`）vs Rust **`9.41 MB`** stripped release binary -> **26.3x smaller（-96.2%）**
+
+| Workload | PY Wall (ms) | RS Wall (ms) | Speedup | PY CPU (ms) | RS CPU (ms) | PY RSS (MB) | RS RSS (MB) | RSS Ratio | RSS Δ% | Goal (≥2x) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Cold CLI `--help` | 206.8 | 13.8 | **15.02x** | 170.0 | 0.0 | 38.16 | 5.44 | **7.02x** | -85.7% | PASS |
+| `discover` (isolated HOME) | 158.0 | 12.2 | **12.92x** | 130.0 | 0.0 | 31.42 | 5.86 | **5.36x** | -81.4% | PASS |
+| `import` (520 sessions, 120 `.zst`, CJK) | 5282.8 | 73.0 | **72.35x** | 4440.0 | 50.0 | 38.62 | 19.16 | **2.02x** | -50.4% | PASS |
+| `auto scan` (520 sessions, 120 `.zst`) | 116.5 | 14.6 | **7.99x** | 100.0 | 0.0 | 32.88 | 9.14 | **3.60x** | -72.2% | PASS |
+| `auto search` (semantic 7k x 1024d f32) | 256.5 | 34.7 | **7.38x** | 200.0 | 10.0 | 119.28 | 25.95 | **4.60x** | -78.2% | PASS |
+| `auto console overview` (7k store) | 87.5 | 8.6 | **10.21x** | 80.0 | 0.0 | 33.77 | 9.11 | **3.71x** | -73.0% | PASS |
+| `auto console memories` (2k rows) | 102.4 | 15.5 | **6.62x** | 90.0 | 0.0 | 42.19 | 16.94 | **2.49x** | -59.9% | PASS |
+| `auto console sessions` (200/5k) | 94.1 | 12.0 | **7.86x** | 80.0 | 0.0 | 34.08 | 9.48 | **3.59x** | -72.2% | PASS |
+| `worklog` (1k candidates) | 139.8 | 14.6 | **9.55x** | 100.0 | 0.0 | 35.84 | 9.22 | **3.89x** | -74.3% | PASS |
+| `handoff` (320 codex sessions) | 299.7 | 17.7 | **16.94x** | 270.0 | 0.0 | 32.11 | 9.03 | **3.56x** | -71.9% | PASS |
+| `auto export initial` (3k sess / 50 proj) | 386.8 | 157.8 | **2.45x** | 350.0 | 370.0 | 40.53 | 13.52 | **3.00x** | -66.7% | PASS |
+| `auto export incr` (3k unchanged) | 190.9 | 25.9 | **7.36x** | 180.0 | 30.0 | 40.64 | 14.36 | **2.83x** | -64.7% | PASS |
+
+- Wave-parallel `embed`（1,056 pending = 9 batches @ 40ms/batch mock HTTP）：`c=1` `408.9 ms`（`11.52 MB`）vs `c=4` **`148.0 ms`**（`12.28 MB`）= **2.76x**，vectors `1056 == 1056`。
+
+### ChromaDB 舊備份清理指令（待 1–2 次 05:30 排程成功後再手動執行，目前刻意保留！）
+
+兩個 HKS store 的舊 ChromaDB 備份共 **`602 MB`**（`14M + 12M + 270M + 306M`），目前仍完整保留作為回退依據；確認 1–2 次夜間 `05:30` 排程皆順利完成後，再視需要手動刪除：
+
+```bash
+rm -rf \
+  /Users/waynetu/Agent_code/Hybrid-Knowledge-System/.hks-runs/openai/ks-session-memory/vector/db/chroma.sqlite3 \
+  /Users/waynetu/Agent_code/Hybrid-Knowledge-System/.hks-runs/openai/ks-session-memory/vector/db/55179b14-a4ad-4187-937a-4d80c2932238 \
+  /Users/waynetu/Agent_code/Hybrid-Knowledge-System/.hks-runs/openai/ks-session-knowledge/vector/db/chroma.sqlite3 \
+  /Users/waynetu/Agent_code/Hybrid-Knowledge-System/.hks-runs/openai/ks-session-knowledge/vector/db/1294f5e9-3c8b-4417-870d-8f3900c63f33
+```
+
+### 回退 plist 調校（如需還原原 `5`/`6` 上限）
+
+```bash
+cp -p ~/Library/LaunchAgents/com.waynetu.session2memory-auto.plist.bak-s2m-reconcile \
+      ~/Library/LaunchAgents/com.waynetu.session2memory-auto.plist
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.waynetu.session2memory-auto.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.waynetu.session2memory-auto.plist
+```

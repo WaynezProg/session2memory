@@ -12,9 +12,9 @@ Environment overrides:
   SESSION2MEMORY_AUTO_STORE           persistent store (default ~/.local/share/session2memory/store)
   SESSION2MEMORY_AUTO_MAX_LLM_CALLS   curation call budget per run (default 40)
   SESSION2MEMORY_AUTO_MAX_RECONCILE_CALLS  calls spent looking for contradicting or repeated
-                                      memories per run (default 5; 0 turns it off)
+                                      memories per run (default 20; 0 turns it off)
   SESSION2MEMORY_AUTO_MAX_RETOPIC_CALLS  calls spent before that on filing memory under
-                                      topics per run (default 6; 0 turns it off)
+                                      topics per run (default 12; 0 turns it off)
   SESSION2MEMORY_AUTO_CURATE_SCOPE    scopes to curate, space separated (default: coding);
                                       "all" curates OpenClaw agents' sessions too
   SESSION2MEMORY_AUTO_SEMANTIC        1 = install the `semantic` extra and keep embeddings
@@ -91,8 +91,8 @@ log_dir="$store/logs"
 mkdir -p "$log_dir"
 report="$log_dir/run-$(date +%Y%m%d-%H%M%S).json"
 
-reconcile_calls="${SESSION2MEMORY_AUTO_MAX_RECONCILE_CALLS:-5}"
-retopic_calls="${SESSION2MEMORY_AUTO_MAX_RETOPIC_CALLS:-6}"
+reconcile_calls="${SESSION2MEMORY_AUTO_MAX_RECONCILE_CALLS:-20}"
+retopic_calls="${SESSION2MEMORY_AUTO_MAX_RETOPIC_CALLS:-12}"
 args=(auto run --store "$store" --max-llm-calls "$max_calls" \
   --max-reconcile-calls "$reconcile_calls" --max-retopic-calls "$retopic_calls" --json)
 if [ "$use_rust" -eq 1 ]; then

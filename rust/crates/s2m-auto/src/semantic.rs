@@ -883,6 +883,36 @@ pub fn semantic_search_with_index(
     pool: usize,
     cached_index: Option<&MmapVectorIndex>,
 ) -> Result<Option<Vec<SearchHit>>> {
+    semantic_search_with_engines(
+        store,
+        query,
+        embedder,
+        reranker,
+        project,
+        reader,
+        limit,
+        pool,
+        cached_index,
+        None,
+    )
+}
+
+/// Same as `semantic_search`, optionally reusing both a cached `MmapVectorIndex` and
+/// a warm `Reranker` (e.g. `LocalOnnxReranker` with idle TTL in `auto serve`).
+#[allow(clippy::too_many_arguments)]
+pub fn semantic_search_with_engines(
+    store: &AutoStore,
+    query: &str,
+    embedder: &dyn Embedder,
+    reranker: Option<&dyn Reranker>,
+    project: Option<&str>,
+    reader: Reader,
+    limit: usize,
+    pool: usize,
+    cached_index: Option<&MmapVectorIndex>,
+    cached_reranker: Option<&dyn Reranker>,
+) -> Result<Option<Vec<SearchHit>>> {
+    let reranker = reranker.or(cached_reranker);
     if query.trim().is_empty() || limit == 0 {
         return Ok(Some(Vec::new()));
     }

@@ -1087,6 +1087,173 @@ fn auto_dry_run_status_and_console_envelope() {
 }
 
 #[test]
+fn phase5_muse_year_boundary_cursor_discovery_and_serve_rpcs() {
+    use chrono::TimeZone;
+    use s2m_cli::auto_bridge::{
+        discover_cursor_cli_recent, discover_cursor_recent, discover_muse_recent,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Muse year-boundary pruning (2026-12-31 kept with 48h safety margin when min_recency=2027-01-01T12:00Z;
+    //    2026-12-28 pruned; dotdir .msp-view-g15 ignored).
+    let muse_root = tmp.path().join("muse");
+    let keep_dir = muse_root.join("2026/12/31/sess-keep");
+    let new_year_dir = muse_root.join("2027/01/01/sess-ny");
+    let old_dir = muse_root.join("2026/12/28/sess-old");
+    let dot_dir = muse_root.join(".msp-view-g15/2027/01/01/sess-dot");
+    for d in [&keep_dir, &new_year_dir, &old_dir, &dot_dir] {
+        fs::create_dir_all(d).expect("mkdir muse dir");
+        fs::write(d.join("session.jsonl"), "{}\n").expect("write session.jsonl");
+        let status = Command::new("touch")
+            .args(["-t", "202701020000"])
+            .arg(d.join("session.jsonl"))
+            .status()
+            .expect("touch mtime");
+        assert!(status.success());
+    }
+    let min_recency = chrono::Utc
+        .with_ymd_and_hms(2027, 1, 1, 12, 0, 0)
+        .single()
+        .expect("ts")
+        .timestamp() as f64;
+    let muse_found: Vec<String> = discover_muse_recent(&muse_root, min_recency)
+        .into_iter()
+        .filter_map(|(p, _, _)| p.parent()?.file_name()?.to_str().map(str::to_string))
+        .collect();
+    assert!(muse_found.contains(&"sess-keep".to_string()), "found={muse_found:?}");
+    assert!(muse_found.contains(&"sess-ny".to_string()), "found={muse_found:?}");
+    assert!(
+        !muse_found.contains(&"sess-dot".to_string()),
+        "dotdir must be skipped: {muse_found:?}"
+    );
+    assert!(
+        !muse_found.contains(&"sess-old".to_string()),
+        "2026-12-28 must be pruned by 48h safety margin: {muse_found:?}"
+    );
+
+    // 2. Cursor direct 2-level discovery (<root>/<ws_hash>/<sid>/store.db)
+    let cursor_root = tmp.path().join("cursor-chats");
+    let cur_db = cursor_root.join("ws_hash_1/sid_cur_1/store.db");
+    fs::create_dir_all(cur_db.parent().expect("parent")).expect("mkdir cursor");
+    fs::write(&cur_db, b"sqlite").expect("write store.db");
+    let cur_found = discover_cursor_recent(&cursor_root, 0.0);
+    assert_eq!(cur_found.len(), 1);
+    assert!(cur_found[0].0.ends_with("sid_cur_1/store.db"));
+
+    // 3. Cursor CLI direct discovery (flat + nested agent-transcripts, ignoring terminals/)
+    let cli_root = tmp.path().join("cursor-projects");
+    let flat = cli_root.join("proj-a/agent-transcripts/flat.jsonl");
+    let nested = cli_root.join("proj-a/agent-transcripts/sid-nested/nested.jsonl");
+    let noise = cli_root.join("proj-a/terminals/ignore.jsonl");
+    for f in [&flat, &nested, &noise] {
+        fs::create_dir_all(f.parent().expect("parent")).expect("mkdir cli");
+        fs::write(f, "{}\n").expect("write jsonl");
+    }
+    let cli_found: Vec<String> = discover_cursor_cli_recent(&cli_root, 0.0)
+        .into_iter()
+        .filter_map(|(p, _, _)| p.file_name()?.to_str().map(str::to_string))
+        .collect();
+    assert!(cli_found.contains(&"flat.jsonl".to_string()));
+    assert!(cli_found.contains(&"nested.jsonl".to_string()));
+    assert!(!cli_found.contains(&"ignore.jsonl".to_string()));
+
+    // 4. auto serve Phase 5 RPCs: unload-reranker + semantic-search dispatch/validation
+    let store = tmp.path().join("serve-p5-store");
+    fs::create_dir_all(&store).expect("mkdir store");
+    let opened = AutoStore::open(&store.join("session2memory.db")).expect("open store");
+    opened
+        .add_memory(&AddMemoryInput {
+            project: "/tmp/p5",
+            kind: "fact",
+            text: "Rust phase 5 warm reranker cache test.",
+            evidence: &[],
+            run_id: None,
+            scope: s2m_auto::Scope::Coding,
+            topic_id: None,
+            supersedes_id: None,
+            now: None,
+        })
+        .expect("add mem");
+    drop(opened);
+
+    let mut session = s2m_cli::serve::ServeSession::new(&store);
+    let unload = session.handle_line(r#"{"id":10,"args":["unload-reranker"]}"#);
+    assert_eq!(unload["id"], 10);
+    assert_eq!(unload["ok"], true);
+    assert_eq!(unload["data"]["unloaded"], true);
+    assert_eq!(unload["data"]["was_loaded"], false);
+
+    let missing_q = session.handle_line(r#"{"id":11,"args":["semantic-search"]}"#);
+    assert_eq!(missing_q["id"], 11);
+    assert_eq!(missing_q["ok"], false);
+
+    let bad_scope = session.handle_line(
+        r#"{"id":12,"args":["semantic-search","--query","reranker","--scope","bogus"]}"#,
+    );
+    assert_eq!(bad_scope["id"], 12);
+    assert_eq!(bad_scope["ok"], false);
+
+    let ok_sem = session.handle_line(
+        r#"{"id":13,"args":["semantic-search","--query","reranker","--no-rerank"]}"#,
+    );
+    assert_eq!(ok_sem["id"], 13);
+    assert_eq!(ok_sem["ok"], true);
+    let hits = ok_sem["data"].as_array().expect("hits array");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0]["text"].as_str().unwrap_or("").contains("reranker"));
+
+    // 5. openclaw-native per-session bad_files quarantine skips unchanged corrupt session
+    let oc_agents = tmp.path().join("oc-agents/alpha/agent");
+    fs::create_dir_all(&oc_agents).expect("mkdir oc-agents");
+    let oc_db = oc_agents.join("openclaw-agent.sqlite");
+    let conn = rusqlite::Connection::open(&oc_db).expect("create oc db");
+    conn.execute_batch(
+        "CREATE TABLE session_windows (session_id TEXT PRIMARY KEY, created_at INTEGER, transcript_updated_at INTEGER);
+         CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, role TEXT, event_zstd BLOB, event_utf8_bytes INTEGER);",
+    )
+    .expect("create oc schema");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT INTO session_windows VALUES ('bad-sess', ?, ?)",
+        rusqlite::params![now_ms, now_ms],
+    )
+    .expect("insert window");
+    conn.execute(
+        "INSERT INTO transcript_events VALUES ('bad-sess', 1, 'user', X'01020304', 99)",
+        [],
+    )
+    .expect("insert corrupt zstd event");
+    drop(conn);
+
+    let sources = s2m_auto::scan::ScanSources {
+        openclaw_agents_root: Some(tmp.path().join("oc-agents")),
+        ..Default::default()
+    };
+    let since = chrono::Utc::now() - chrono::Duration::days(1);
+    let provider = s2m_cli::auto_bridge::AdapterScanProvider;
+    let empty_bad = std::collections::HashMap::new();
+    let mut r1 = s2m_auto::scan::ScanReport::default();
+    let _ = s2m_auto::scan::ScanProvider::collect_records_with_quarantine(
+        &provider, &sources, since, 100_000_000, &empty_bad, &mut r1,
+    );
+    assert_eq!(r1.read_errors, 1, "expected 1 read_error: {r1:?}");
+    assert_eq!(r1.new_bad_files.len(), 1);
+    assert!(r1.new_bad_files[0].0.ends_with("#alpha/bad-sess"));
+
+    let mut bad_map = std::collections::HashMap::new();
+    for (p, m) in r1.new_bad_files {
+        bad_map.insert(p, m);
+    }
+    let mut r2 = s2m_auto::scan::ScanReport::default();
+    let _ = s2m_auto::scan::ScanProvider::collect_records_with_quarantine(
+        &provider, &sources, since, 100_000_000, &bad_map, &mut r2,
+    );
+    assert_eq!(r2.read_errors, 0, "quarantined session must not re-error: {r2:?}");
+    assert_eq!(r2.quarantined_errors, 1, "expected 1 quarantined_errors: {r2:?}");
+}
+
+#[test]
 fn handoff_and_session_start_hook() {
     let tmp = TempDir::new().expect("tempdir");
     let fake_home = tmp.path().join("home");

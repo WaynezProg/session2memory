@@ -21,7 +21,8 @@ use crate::files::{archive_claude, compress_codex_rollouts, purge_holding, FileC
 use crate::reconcile::{reconcile, reconcile_with_concurrency};
 use crate::retopic::{refile, refile_with_concurrency, retopic, retopic_with_concurrency};
 use crate::scan::{
-    scan_with_provider, ScanProvider, ScanRegistry, ScanSources, DEFAULT_MAX_FILE_BYTES,
+    load_bad_files, merge_bad_files, save_bad_files, scan_with_provider_quarantined, ScanProvider,
+    ScanRegistry, ScanSources, DEFAULT_MAX_FILE_BYTES,
 };
 use crate::scope::Reader;
 use crate::semantic::{
@@ -423,16 +424,28 @@ fn run_step(
                     "since": now_iso(Some(since)),
                 }));
             };
-            let scan_report = scan_with_provider(
+            let existing_bad = load_bad_files(store);
+            let scan_report = scan_with_provider_quarantined(
                 registry,
                 store,
                 &config.sources,
                 provider,
                 since,
                 config.max_file_bytes,
+                &existing_bad,
             )?;
-            if !config.dry_run && scan_report.read_errors == 0 {
-                store.set_meta(LAST_SCAN_KEY, &now_iso(Some(now)))?;
+            if !config.dry_run {
+                let next_bad = merge_bad_files(
+                    &existing_bad,
+                    &scan_report.new_bad_files,
+                    &scan_report.recovered_bad_files,
+                );
+                if next_bad != existing_bad {
+                    save_bad_files(store, &next_bad)?;
+                }
+                if scan_report.read_errors == 0 {
+                    store.set_meta(LAST_SCAN_KEY, &now_iso(Some(now)))?;
+                }
             }
             let mut val = serde_json::to_value(scan_report)?;
             if let Some(map) = val.as_object_mut() {

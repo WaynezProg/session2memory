@@ -1110,3 +1110,74 @@ fn bug_hunter_regressions() {
     let best = s2m_state::handoff::latest_codex_state_db(&codex_dir).unwrap();
     assert_eq!(best.file_name().and_then(|n| n.to_str()), Some("state_0.sqlite"));
 }
+
+#[test]
+fn previous_sessions_parallel_dedup_and_order() {
+    use s2m_state::session_start::{claude_project_dir, previous_sessions, Candidate};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let claude_root = tmp.path().join("claude");
+    let claude_ws = claude_project_dir(&claude_root, &ws);
+    fs::create_dir_all(&claude_ws).unwrap();
+    fs::write(claude_ws.join("c-old.jsonl"), "{}\n").unwrap();
+    fs::write(claude_ws.join("c-cur.jsonl"), "{}\n").unwrap();
+
+    let mut roots = BTreeMap::new();
+    roots.insert("claude".to_string(), claude_root);
+    roots.insert("grok".to_string(), tmp.path().join("grok"));
+    roots.insert("codex".to_string(), tmp.path().join("codex"));
+
+    let extra = |_roots: &BTreeMap<String, PathBuf>, _ws: &Path, _since: f64| -> Vec<Candidate> {
+        vec![
+            Candidate {
+                tool: "cursor".to_string(),
+                session_id: "shared-1".to_string(),
+                path: PathBuf::from("/tmp/store.db"),
+                recency: 5000.0,
+                size: 10,
+                record: None,
+            },
+            Candidate {
+                tool: "cursor-cli".to_string(),
+                session_id: "shared-1".to_string(),
+                path: PathBuf::from("/tmp/cli.jsonl"),
+                recency: 6000.0,
+                size: 10,
+                record: None,
+            },
+            Candidate {
+                tool: "cursor-cli".to_string(),
+                session_id: "cli-only".to_string(),
+                path: PathBuf::from("/tmp/cli2.jsonl"),
+                recency: 4000.0,
+                size: 10,
+                record: None,
+            },
+            Candidate {
+                tool: "muse".to_string(),
+                session_id: "muse-1".to_string(),
+                path: PathBuf::from("/tmp/session.jsonl"),
+                recency: 4000.0,
+                size: 10,
+                record: None,
+            },
+        ]
+    };
+
+    let found = previous_sessions(&roots, &ws, Some(("claude", "c-cur")), 0.0, Some(&extra));
+    let keys: Vec<String> = found.iter().map(Candidate::source_key).collect();
+
+    // `cursor-cli:shared-1` deduped in favor of `cursor:shared-1`; `claude:c-cur` excluded;
+    // equal recency preserves stable order (`cursor-cli:cli-only` before `muse:muse-1`).
+    assert!(!keys.contains(&"cursor-cli:shared-1".to_string()));
+    assert!(!keys.contains(&"claude:c-cur".to_string()));
+    assert!(keys.contains(&"cursor:shared-1".to_string()));
+    assert!(keys.contains(&"claude:c-old".to_string()));
+    let pos_cli = keys.iter().position(|k| k == "cursor-cli:cli-only").unwrap();
+    let pos_muse = keys.iter().position(|k| k == "muse:muse-1").unwrap();
+    assert!(pos_cli < pos_muse);
+    assert!(found.windows(2).all(|w| w[0].recency >= w[1].recency));
+}
