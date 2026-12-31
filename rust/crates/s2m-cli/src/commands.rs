@@ -57,8 +57,8 @@ use serde_json::{json, Map, Value};
 
 use crate::auto_bridge::{
     find_extra_hook_candidates, init_state_schema, render_project_memory,
-    resolve_openclaw_workspace, AdapterScanProvider, LazyStateStore, StateFileCopySink,
-    StateScanRegistry,
+    resolve_openclaw_workspace, AdapterScanProvider, DryRunScanRegistry, LazyStateStore,
+    StateFileCopySink, StateScanRegistry,
 };
 use crate::cli::{AutoCommands, Commands, MemoryCommands, ReviewCommands};
 use crate::common::{
@@ -1518,12 +1518,21 @@ fn dispatch_auto(cmd: AutoCommands) -> Result<(), CliError> {
             let lazy_state = (!dry_run)
                 .then(|| LazyStateStore::new(store_dir.join(AUTO_DB_NAME), store_dir.clone()));
             let mut scan_reg = lazy_state.as_ref().map(StateScanRegistry::new);
+            let mut dry_reg = dry_run
+                .then(|| DryRunScanRegistry::from_db_read_only(&store_dir.join(AUTO_DB_NAME)));
             let mut copy_sink = lazy_state.as_ref().map(StateFileCopySink::new);
+            let registry_ref: Option<&mut dyn s2m_auto::scan::ScanRegistry> = if dry_run {
+                dry_reg
+                    .as_mut()
+                    .map(|r| r as &mut dyn s2m_auto::scan::ScanRegistry)
+            } else {
+                scan_reg
+                    .as_mut()
+                    .map(|r| r as &mut dyn s2m_auto::scan::ScanRegistry)
+            };
             let hooks = RunHooks {
                 provider: Some(&provider),
-                registry: scan_reg
-                    .as_mut()
-                    .map(|r| r as &mut dyn s2m_auto::scan::ScanRegistry),
+                registry: registry_ref,
                 copy_sink: copy_sink
                     .as_mut()
                     .map(|c| c as &mut dyn s2m_auto::FileCopySink),

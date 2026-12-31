@@ -90,6 +90,159 @@ impl ScanRegistry for StateScanRegistry<'_> {
     }
 }
 
+/// Read-only in-memory `ScanRegistry` used during `auto run --dry-run`.
+///
+/// Seeds existing `sources`, `source_versions`, and `source_locations` read-only from
+/// `session2memory.db` (when present) without ever creating directories or writing to disk.
+pub struct DryRunScanRegistry {
+    latest_version: std::collections::HashMap<String, i64>,
+    digest_version: std::collections::HashMap<(String, String), i64>,
+    seen_locations: HashSet<(String, String, String)>,
+    latest_locations: HashSet<(String, String, i64)>,
+}
+
+impl DryRunScanRegistry {
+    pub fn from_db_read_only(db_path: &Path) -> Self {
+        let mut reg = Self {
+            latest_version: std::collections::HashMap::new(),
+            digest_version: std::collections::HashMap::new(),
+            seen_locations: HashSet::new(),
+            latest_locations: HashSet::new(),
+        };
+        if !db_path.is_file() {
+            return reg;
+        }
+        let Ok(conn) = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return reg;
+        };
+        let _ = conn.execute_batch("PRAGMA query_only=1;");
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+
+        if let Ok(mut stmt) = conn.prepare("SELECT source_key, version_no FROM sources") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for (k, v) in rows.filter_map(Result::ok) {
+                    reg.latest_version.insert(k, v);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT source_key, content_digest, version_no FROM source_versions",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                for (k, d, v) in rows.filter_map(Result::ok) {
+                    reg.digest_version.insert((k, d), v);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT source_key, path, content_digest, version_no FROM source_locations",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                for (k, p, d, v) in rows.filter_map(Result::ok) {
+                    reg.seen_locations.insert((k.clone(), p.clone(), d));
+                    reg.latest_locations.insert((k, p, v));
+                }
+            }
+        }
+        reg
+    }
+}
+
+impl ScanRegistry for DryRunScanRegistry {
+    fn register_home(&mut self, _home: &SourceHome) -> Result<()> {
+        Ok(())
+    }
+
+    fn observe(
+        &mut self,
+        record: &SessionRecord,
+        _workspace_id: Option<&str>,
+    ) -> Result<ScanObservation> {
+        let content_digest = record
+            .content_digest
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("observe() requires content_digest"))?;
+        let key = record.source_key();
+        let source_posix = path_to_posix(&record.source_path);
+        let Some(&latest) = self.latest_version.get(&key) else {
+            self.latest_version.insert(key.clone(), 1);
+            self.digest_version
+                .insert((key.clone(), content_digest.to_string()), 1);
+            self.seen_locations
+                .insert((key.clone(), source_posix.clone(), content_digest.to_string()));
+            self.latest_locations.insert((key, source_posix, 1));
+            return Ok(ScanObservation {
+                reason: "first-seen".to_string(),
+                has_new_content: true,
+                version_no: 1,
+            });
+        };
+
+        if let Some(&known_version) = self
+            .digest_version
+            .get(&(key.clone(), content_digest.to_string()))
+        {
+            let seen_here = self.seen_locations.contains(&(
+                key.clone(),
+                source_posix.clone(),
+                content_digest.to_string(),
+            ));
+            let held_latest =
+                self.latest_locations
+                    .contains(&(key.clone(), source_posix.clone(), latest));
+            if !seen_here && held_latest && known_version != latest {
+                let vno = latest + 1;
+                self.latest_version.insert(key.clone(), vno);
+                self.digest_version
+                    .insert((key.clone(), content_digest.to_string()), vno);
+                self.seen_locations
+                    .insert((key.clone(), source_posix.clone(), content_digest.to_string()));
+                self.latest_locations.insert((key, source_posix, vno));
+                return Ok(ScanObservation {
+                    reason: "rewrite".to_string(),
+                    has_new_content: true,
+                    version_no: vno,
+                });
+            }
+            return Ok(ScanObservation {
+                reason: if seen_here { "unchanged" } else { "alias" }.to_string(),
+                has_new_content: false,
+                version_no: known_version,
+            });
+        }
+
+        let vno = latest + 1;
+        self.latest_version.insert(key.clone(), vno);
+        self.digest_version
+            .insert((key.clone(), content_digest.to_string()), vno);
+        self.seen_locations
+            .insert((key.clone(), source_posix.clone(), content_digest.to_string()));
+        self.latest_locations.insert((key, source_posix, vno));
+        Ok(ScanObservation {
+            reason: "append".to_string(),
+            has_new_content: true,
+            version_no: vno,
+        })
+    }
+}
+
 /// Adapts `LazyStateStore`'s `SourceRegistry` to `s2m_auto::files::FileCopySink`.
 pub struct StateFileCopySink<'a> {
     store: &'a LazyStateStore,
@@ -157,10 +310,10 @@ fn recent_files(
         if !meta.is_file() {
             continue;
         }
-        report.files_seen += 1;
         if changed(&path) < cutoff {
             continue;
         }
+        report.files_seen += 1;
         if meta.len() > max_bytes {
             report.files_skipped_large += 1;
             continue;

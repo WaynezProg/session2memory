@@ -1462,21 +1462,30 @@ def check_auto_and_console(root: Path, home: Path, env: dict[str, str]) -> tuple
         ["auto", "run", "--dry-run", "--step", "scan", "--json", "--store", str(dry_store_rs)],
         env=env,
     )
+    py_dry_j = json.loads(py_dry.stdout) if py_dry.returncode == 0 else {}
+    rs_dry_j = json.loads(rs_dry.stdout) if rs_dry.returncode == 0 else {}
+    py_dry_scan = py_dry_j.get("scan", {}) if isinstance(py_dry_j, dict) else {}
+    rs_dry_scan = rs_dry_j.get("scan", {}) if isinstance(rs_dry_j, dict) else {}
     dry_ok = (
         py_dry.returncode == 0
         and rs_dry.returncode == 0
         and not dry_store_py.exists()
         and not dry_store_rs.exists()
+        and "skipped" not in rs_dry_scan
+        and py_dry_scan.get("files_seen") == rs_dry_scan.get("files_seen")
+        and py_dry_scan.get("sessions_new") == rs_dry_scan.get("sessions_new")
+        and py_dry_scan.get("by_tool") == rs_dry_scan.get("by_tool")
     )
     detail = ""
     if not dry_ok:
         detail = (
             f"rc py={py_dry.returncode} rs={rs_dry.returncode} "
             f"py_exists={dry_store_py.exists()} rs_exists={dry_store_rs.exists()}\n"
+            f"py_scan={py_dry_scan}\nrs_scan={rs_dry_scan}\n"
             f"rs_err={rs_dry.stderr[:300]}"
         )
     record(
-        "auto run --dry-run (no store_dir created)",
+        "auto run --dry-run (no store_dir, real scan counts)",
         dry_ok,
         detail,
         owner="@auto-engine/@cli-builder",

@@ -759,7 +759,13 @@ fn auto_dry_run_status_and_console_envelope() {
     );
     assert_eq!(bad_step.status.code(), Some(2));
 
-    // dry-run creates ZERO store dir or DB
+    // dry-run creates ZERO store dir or DB AND actually runs scan (not skipped!)
+    let dry_codex_ws = tmp.path().join("dry-ws");
+    fs::create_dir_all(&dry_codex_ws).expect("mkdir dry-ws");
+    let dry_codex_root = fake_home.join(".codex/sessions");
+    let dry_rollout = write_codex_fixture(&dry_codex_root, &dry_codex_ws);
+    // Ensure mtime is recent so --since-days 30 picks it up (write_codex_fixture creates it now).
+    assert!(dry_rollout.is_file());
     let dry = run_cli(
         &[
             "auto",
@@ -779,6 +785,19 @@ fn auto_dry_run_status_and_console_envelope() {
         Some(0),
         "stderr={}",
         String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).expect("dry-run json");
+    assert!(
+        dry_json["scan"].get("skipped").is_none(),
+        "dry-run scan must NOT be skipped: {dry_json}"
+    );
+    assert!(
+        dry_json["scan"]["sessions_new"].as_u64().unwrap_or(0) >= 1,
+        "expected sessions_new >= 1: {dry_json}"
+    );
+    assert!(
+        dry_json["scan"]["files_seen"].as_u64().unwrap_or(0) >= 1,
+        "expected files_seen >= 1: {dry_json}"
     );
     assert!(
         !store.exists(),
